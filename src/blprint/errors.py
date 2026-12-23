@@ -71,6 +71,17 @@ class ResolutionError(BlprintError):
     """Raised when a Ref or template cannot be resolved."""
 
 
+class UnresolvedObjectError(ResolutionError):
+    """Raised when an object reference has no external id yet."""
+
+    def __init__(self, object_key: str) -> None:
+        self.object_key = object_key
+        super().__init__(
+            f"Cannot resolve objects.{object_key}.id: "
+            f"object {object_key!r} has no external id yet"
+        )
+
+
 class ExecutionError(BlprintError):
     """Raised by RunReport.raise_for_error() for a failed run."""
 
@@ -92,5 +103,6 @@ __all__ = [
     "TargetError",
     "HookError",
     "ResolutionError",
+    "UnresolvedObjectError",
     "ExecutionError",
 ]

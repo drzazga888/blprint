@@ -5,10 +5,8 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import inspect
-import types
-import typing
 from collections.abc import Awaitable, Callable, Mapping
-from typing import Any, get_args, get_origin, get_type_hints
+from typing import Any
 
 from .context import Context
 from .dag import build_graph
@@ -20,6 +18,7 @@ from .errors import (
     RecipeError,
     ResolutionError,
     TargetError,
+    UnresolvedObjectError,
     ValidationError,
 )
 from .model import FieldChange, ObjectSpec, Recipe, TargetRecord
@@ -28,10 +27,10 @@ from .report import (
     Action,
     ExecutionMode,
     ObjectResult,
-    Phase,
     RunError,
     RunReport,
     RunStatus,
+    Stage,
 )
 
 
@@ -43,77 +42,12 @@ class _NodeFailure(Exception):
         self.cause = cause
 
 
-def _is_typed_dict(schema: Any) -> bool:
-    return (
-        isinstance(schema, type)
-        and issubclass(schema, dict)
-        and hasattr(schema, "__required_keys__")
-        and hasattr(schema, "__optional_keys__")
-    )
-
-
-def _matches_annotation(value: Any, annotation: Any) -> bool:
-    if annotation is Any or annotation is object:
-        return True
-    origin = get_origin(annotation)
-    if origin in (typing.Union, types.UnionType):
-        return any(_matches_annotation(value, arg) for arg in get_args(annotation))
-    if origin is typing.Literal:
-        return value in get_args(annotation)
-    if origin in (list, set, frozenset, tuple, dict):
-        if not isinstance(value, origin):
-            return False
-        args = get_args(annotation)
-        if not args:
-            return True
-        if origin is tuple:
-            if len(args) == 2 and args[1] is Ellipsis:
-                return all(_matches_annotation(item, args[0]) for item in value)
-            return len(value) == len(args) and all(
-                _matches_annotation(item, arg)
-                for item, arg in zip(value, args)
-            )
-        if origin is dict:
-            if len(args) != 2:
-                return True
-            return all(
-                _matches_annotation(k, args[0])
-                and _matches_annotation(v, args[1])
-                for k, v in value.items()
-            )
-        return all(_matches_annotation(item, args[0]) for item in value)
-    try:
-        return isinstance(value, annotation)
-    except TypeError:
-        return True
-
-
-def _validate_typed_dict(schema: type, raw: Mapping[str, Any]) -> dict[str, Any]:
-    try:
-        hints = get_type_hints(schema)
-    except Exception:
-        hints = dict(getattr(schema, "__annotations__", {}))
-    required = set(getattr(schema, "__required_keys__", ()))
-    optional = set(getattr(schema, "__optional_keys__", ()))
-    missing = sorted(required - set(raw))
-    if missing:
-        raise InputError(
-            "Missing required input(s): " + ", ".join(repr(name) for name in missing)
-        )
-    allowed = required | optional
-    for name, value in raw.items():
-        if name not in allowed:
-            raise InputError(f"Unexpected input: {name!r}")
-        annotation = hints.get(name)
-        if annotation is not None and not _matches_annotation(value, annotation):
-            raise InputError(
-                f"Input {name!r} has invalid type: expected {annotation!r}"
-            )
-    return dict(raw)
-
-
 def prepare_inputs(schema: Any, raw: Any) -> Any:
-    """Validate/normalize raw inputs according to ``inputs_schema``."""
+    """Validate/normalize raw inputs according to ``inputs_schema``.
+
+    Supported schema forms are a dataclass type or a callable receiving the
+    raw mapping and returning normalized inputs (``None`` keeps the mapping).
+    """
     if raw is None:
         raw = {}
     if not isinstance(raw, Mapping):
@@ -121,20 +55,10 @@ def prepare_inputs(schema: Any, raw: Any) -> Any:
     data = dict(raw)
     if schema is None:
         return data
-    if _is_typed_dict(schema):
-        return _validate_typed_dict(schema, data)
     if isinstance(schema, type) and dataclasses.is_dataclass(schema):
         try:
             return schema(**data)
         except (TypeError, ValueError) as exc:
-            raise InputError(str(exc)) from exc
-    model_validate = getattr(schema, "model_validate", None)
-    if callable(model_validate):
-        try:
-            return model_validate(data)
-        except InputError:
-            raise
-        except Exception as exc:
             raise InputError(str(exc)) from exc
     if callable(schema):
         try:
@@ -156,22 +80,32 @@ async def _maybe_await(value: Any) -> Any:
 async def _run_dag(
     deps: Mapping[str, set[str]],
     runner: Callable[[str], Awaitable[Any]],
+    *,
+    drain_on_error: bool = False,
 ) -> None:
-    """Run nodes respecting dependencies, maximally concurrently, abort on error."""
+    """Run nodes respecting dependencies, maximally concurrently.
+
+    On failure, new nodes stop being scheduled. If ``drain_on_error`` is true,
+    already running nodes are allowed to finish so their results are recorded;
+    otherwise they are cancelled immediately.
+    """
     pending = set(deps)
     done: set[str] = set()
     running: dict[asyncio.Future[Any], str] = {}
     first_error: BaseException | None = None
 
     while pending or running:
-        ready = sorted(
-            node for node in pending if deps.get(node, set()) <= done
-        )
-        for node in ready:
-            pending.remove(node)
-            task = asyncio.ensure_future(runner(node))
-            running[task] = node
+        if first_error is None:
+            ready = sorted(
+                node for node in pending if deps.get(node, set()) <= done
+            )
+            for node in ready:
+                pending.remove(node)
+                task = asyncio.ensure_future(runner(node))
+                running[task] = node
         if not running:
+            if first_error is not None:
+                break
             raise RecipeError(
                 "Unable to schedule recipe nodes (unresolved dependency cycle)"
             )
@@ -186,12 +120,14 @@ async def _run_dag(
             exc = task.exception()
             if exc is not None and first_error is None:
                 first_error = exc
-        if first_error is not None:
+        if first_error is not None and not drain_on_error:
             for task in running:
                 task.cancel()
             if running:
                 await asyncio.gather(*running.keys(), return_exceptions=True)
             raise first_error
+    if first_error is not None:
+        raise first_error
 
 
 def _extract_known_ids(previous: Any) -> dict[str, str]:
@@ -218,7 +154,6 @@ def _extract_known_ids(previous: Any) -> dict[str, str]:
                 if ext is not None:
                     ids[str(key)] = str(ext)
             return ids
-        # Plain mapping {object_key: external_id}
         ids = {}
         for key, value in previous.items():
             if isinstance(value, str):
@@ -261,10 +196,9 @@ def _compute_changes(
         if spec.compare_fields is not None
         else list(desired_norm.keys())
     )
-    ignored = set(spec.ignore_fields)
     changes: dict[str, FieldChange] = {}
     for name in keys:
-        if name in ignored or name not in desired_norm:
+        if name not in desired_norm:
             continue
         new_value = desired_norm[name]
         present = name in current_norm
@@ -296,7 +230,7 @@ class _Run:
         code: str,
         message: str,
         *,
-        phase: Phase | None = None,
+        stage: Stage | None = None,
         node: str | None = None,
         object_type: str | None = None,
         details: dict[str, Any] | None = None,
@@ -305,7 +239,7 @@ class _Run:
             RunError(
                 code=code,
                 message=message,
-                phase=phase or self.report.phase,
+                stage=stage or self.report.stage,
                 node=node,
                 object_type=object_type,
                 details=details or {},
@@ -324,6 +258,28 @@ class _Run:
             raise
         except Exception as exc:
             raise HookError(name, exc) from exc
+
+    async def _invoke_optional_hook(
+        self,
+        name: str,
+        *args: Any,
+        stage: Stage,
+        node: str | None = None,
+        object_type: str | None = None,
+    ) -> None:
+        try:
+            await self._invoke_hook(name, *args)
+        except HookError as exc:
+            self.report.warnings.append(
+                RunError(
+                    code="hook_error",
+                    message=str(exc),
+                    stage=stage,
+                    node=node,
+                    object_type=object_type,
+                    details={"hook": exc.hook},
+                )
+            )
 
     async def _target_call(
         self,
@@ -367,38 +323,38 @@ class _Run:
             return self._fail(
                 "input_invalid",
                 str(exc) or type(exc).__name__,
-                phase=Phase.INPUTS,
+                stage=Stage.INPUTS,
             )
         self.ctx.inputs = validated_inputs
 
-        self.report.phase = Phase.HOOKS
+        self.report.stage = Stage.HOOKS
         try:
             await self._invoke_hook("before_run", self.ctx)
         except HookError as exc:
             return self._fail(
                 "hook_error",
                 str(exc),
-                phase=Phase.HOOKS,
+                stage=Stage.HOOKS,
                 details={"hook": exc.hook},
             )
 
-        self.report.phase = Phase.COMPUTED
+        self.report.stage = Stage.COMPUTED
         try:
             graph = build_graph(self.recipe)
         except CycleError as exc:
             return self._fail(
                 "cycle_detected",
                 str(exc),
-                phase=Phase.COMPUTED,
+                stage=Stage.COMPUTED,
                 details={"cycle": exc.cycle},
             )
         except DependencyError as exc:
             return self._fail(
-                "dependency_error", str(exc), phase=Phase.COMPUTED
+                "dependency_error", str(exc), stage=Stage.COMPUTED
             )
         except RecipeError as exc:
             return self._fail(
-                "invalid_recipe", str(exc), phase=Phase.COMPUTED
+                "invalid_recipe", str(exc), stage=Stage.COMPUTED
             )
 
         computed_specs = {node.name: node for node in self.recipe.computed}
@@ -418,7 +374,7 @@ class _Run:
             return self._fail(
                 "computed_failed",
                 f"Computed {failure.key!r} failed: {cause}",
-                phase=Phase.COMPUTED,
+                stage=Stage.COMPUTED,
                 node=failure.key,
                 details={
                     "error_type": type(cause).__name__,
@@ -426,7 +382,7 @@ class _Run:
                 },
             )
 
-        self.report.phase = Phase.VALIDATIONS
+        self.report.stage = Stage.VALIDATIONS
         validation_errors: list[RunError] = []
         for validation in self.recipe.validations:
             message: str | None = None
@@ -451,7 +407,7 @@ class _Run:
                     RunError(
                         code="validation_failed",
                         message=message,
-                        phase=Phase.VALIDATIONS,
+                        stage=Stage.VALIDATIONS,
                         node=validation.name,
                         details={"validation": validation.name},
                     )
@@ -468,10 +424,10 @@ class _Run:
             return self._fail(
                 "target_missing",
                 "ExecutionMode.PREVALIDATE/APPLY requires a target adapter",
-                phase=Phase.OBJECTS,
+                stage=Stage.OBJECTS,
             )
 
-        self.report.phase = Phase.OBJECTS
+        self.report.stage = Stage.OBJECTS
         self.ctx.allow_missing_object_ids = self.mode is ExecutionMode.PREVALIDATE
         self.specs = {spec.key: spec for spec in self.recipe.objects}
 
@@ -485,7 +441,9 @@ class _Run:
                 raise _NodeFailure("object", key, exc) from exc
 
         try:
-            await _run_dag(graph.object_deps, run_object)
+            await _run_dag(
+                graph.object_deps, run_object, drain_on_error=True
+            )
         except _NodeFailure as failure:
             cause = failure.cause
             spec = self.specs.get(failure.key)
@@ -508,7 +466,7 @@ class _Run:
             return self._fail(
                 code,
                 f"Object {failure.key!r} failed: {cause}",
-                phase=Phase.OBJECTS,
+                stage=Stage.OBJECTS,
                 node=failure.key,
                 object_type=object_type,
                 details=details,
@@ -517,40 +475,21 @@ class _Run:
         return await self._finish()
 
     async def _finish(self) -> RunReport:
-        self.report.phase = Phase.DONE
+        self.report.stage = Stage.DONE
         self.report.status = RunStatus.OK
-        try:
-            await self._invoke_hook("after_run", self.ctx, self.report)
-        except HookError as exc:
-            self.report.status = RunStatus.FAILED
-            self.report.phase = Phase.HOOKS
-            self.report.errors.append(
-                RunError(
-                    code="hook_error",
-                    message=str(exc),
-                    phase=Phase.HOOKS,
-                    details={"hook": exc.hook},
-                )
-            )
+        await self._invoke_optional_hook(
+            "after_run", self.ctx, self.report, stage=Stage.HOOKS
+        )
         return self.report
 
-    async def _process_object(self, spec: ObjectSpec) -> None:
-        resolved_fields = self.ctx.resolve(spec.fields)
-        if not isinstance(resolved_fields, Mapping):
+    def _resolve_payload(self, spec: ObjectSpec) -> dict[str, Any]:
+        resolved = self.ctx.resolve(spec.fields)
+        if not isinstance(resolved, Mapping):
             raise ResolutionError(
                 f"Fields of object {spec.key!r} must resolve to a mapping"
             )
-        payload = dict(resolved_fields)
-
-        lookup_match: dict[str, Any] | None = None
-        if spec.match is not None:
-            resolved_match = self.ctx.resolve(spec.match)
-            if not isinstance(resolved_match, Mapping):
-                raise ResolutionError(
-                    f"Match of object {spec.key!r} must resolve to a mapping"
-                )
-            lookup_match = dict(resolved_match)
-        elif spec.lookup_fields is not None:
+        payload = dict(resolved)
+        if spec.lookup_fields is not None:
             missing = [
                 name for name in spec.lookup_fields if name not in payload
             ]
@@ -559,8 +498,11 @@ class _Run:
                     f"Object {spec.key!r} lookup_fields missing from payload: "
                     + ", ".join(missing)
                 )
-            lookup_match = {name: payload[name] for name in spec.lookup_fields}
+        return payload
 
+    async def _discover(
+        self, spec: ObjectSpec, payload: Mapping[str, Any]
+    ) -> TargetRecord | None:
         existing: TargetRecord | None = None
         known_id = self.known_ids.get(spec.key)
         if known_id is not None:
@@ -579,7 +521,10 @@ class _Run:
                     object_type=spec.object_type,
                     external_id=known_id,
                 )
-        if existing is None and lookup_match is not None:
+        if existing is None and spec.lookup_fields is not None:
+            lookup_match = {
+                name: payload[name] for name in spec.lookup_fields
+            }
             existing = await self._target_call(
                 "lookup",
                 "lookup",
@@ -593,93 +538,103 @@ class _Run:
                     operation="lookup",
                     object_type=spec.object_type,
                 )
+        return existing
 
-        if existing is not None:
-            current_data = dict(existing.data)
-            changes, desired_norm, current_norm = _compute_changes(
-                spec, payload, current_data
+    async def _reconcile_existing(
+        self,
+        spec: ObjectSpec,
+        payload: dict[str, Any],
+        existing: TargetRecord,
+    ) -> None:
+        current_data = dict(existing.data)
+        changes, _, _ = _compute_changes(spec, payload, current_data)
+        if not changes:
+            self._store_result(
+                ObjectResult(
+                    key=spec.key,
+                    object_type=spec.object_type,
+                    action=Action.UNCHANGED,
+                    external_id=existing.id,
+                    changes={},
+                    payload=payload,
+                    current=current_data,
+                )
             )
-            if not changes:
-                self._store_result(
-                    ObjectResult(
-                        key=spec.key,
-                        object_type=spec.object_type,
-                        action=Action.UNCHANGED,
-                        external_id=existing.id,
-                        changes={},
-                        payload=payload,
-                        current=current_data,
-                    )
+            return
+        if self.mode is ExecutionMode.PREVALIDATE:
+            self._store_result(
+                ObjectResult(
+                    key=spec.key,
+                    object_type=spec.object_type,
+                    action=Action.PLANNED_UPDATE,
+                    external_id=existing.id,
+                    changes=changes,
+                    payload=payload,
+                    current=current_data,
                 )
-                return
-            if self.mode is ExecutionMode.PREVALIDATE:
-                self._store_result(
-                    ObjectResult(
-                        key=spec.key,
-                        object_type=spec.object_type,
-                        action=Action.PLANNED_UPDATE,
-                        external_id=existing.id,
-                        changes=changes,
-                        payload=payload,
-                        current=current_data,
-                    )
-                )
-                return
+            )
+            return
 
-            if spec.update_payload == "changes":
-                update_payload: dict[str, Any] = {
-                    name: payload[name]
-                    for name in changes
-                    if name in payload
-                }
-            else:
-                update_payload = dict(payload)
-            changed = await self._invoke_hook(
-                "before_mutation", self.ctx, spec, update_payload
-            )
-            if changed is not None:
-                if not isinstance(changed, Mapping):
-                    raise HookError(
-                        "before_mutation",
-                        TypeError("before_mutation must return a mapping or None"),
-                    )
-                update_payload = dict(changed)
-            record = await self._target_call(
-                "update",
-                "update",
-                spec.object_type,
-                existing.id,
-                update_payload,
+        if spec.update_payload == "changes":
+            update_payload: dict[str, Any] = {
+                name: payload[name] for name in changes if name in payload
+            }
+        else:
+            update_payload = dict(payload)
+        changed = await self._invoke_hook(
+            "before_mutation", self.ctx, spec, update_payload
+        )
+        if changed is not None:
+            if not isinstance(changed, Mapping):
+                raise HookError(
+                    "before_mutation",
+                    TypeError("before_mutation must return a mapping or None"),
+                )
+            update_payload = dict(changed)
+        record = await self._target_call(
+            "update",
+            "update",
+            spec.object_type,
+            existing.id,
+            update_payload,
+            object_type=spec.object_type,
+            external_id=existing.id,
+        )
+        if not isinstance(record, TargetRecord) or not record.id:
+            raise TargetError(
+                "update must return a TargetRecord with an id",
+                operation="update",
                 object_type=spec.object_type,
                 external_id=existing.id,
             )
-            if not isinstance(record, TargetRecord) or not record.id:
-                raise TargetError(
-                    "update must return a TargetRecord with an id",
-                    operation="update",
-                    object_type=spec.object_type,
-                    external_id=existing.id,
-                )
-            result = ObjectResult(
-                key=spec.key,
-                object_type=spec.object_type,
-                action=Action.UPDATED,
-                external_id=record.id,
-                changes=changes,
-                payload=update_payload,
-                current=dict(record.data) if record.data else current_data,
-            )
-            self._store_result(result)
-            await self._invoke_hook("after_mutation", self.ctx, spec, result)
-            return
+        result = ObjectResult(
+            key=spec.key,
+            object_type=spec.object_type,
+            action=Action.UPDATED,
+            external_id=record.id,
+            changes=changes,
+            payload=update_payload,
+            current=dict(record.data) if record.data else current_data,
+        )
+        self._store_result(result)
+        await self._invoke_optional_hook(
+            "after_mutation",
+            self.ctx,
+            spec,
+            result,
+            stage=Stage.OBJECTS,
+            node=spec.key,
+            object_type=spec.object_type,
+        )
 
+    async def _create(
+        self, spec: ObjectSpec, payload: dict[str, Any]
+    ) -> None:
         if self.mode is ExecutionMode.PREVALIDATE:
             _, desired_norm, _ = _compute_changes(spec, payload, {})
-            ignored = set(spec.ignore_fields)
             changes = {
                 name: FieldChange(before=None, after=value)
                 for name, value in desired_norm.items()
-                if name not in ignored
             }
             self._store_result(
                 ObjectResult(
@@ -731,7 +686,38 @@ class _Run:
             current=dict(record.data) if record.data else dict(create_payload),
         )
         self._store_result(result)
-        await self._invoke_hook("after_mutation", self.ctx, spec, result)
+        await self._invoke_optional_hook(
+            "after_mutation",
+            self.ctx,
+            spec,
+            result,
+            stage=Stage.OBJECTS,
+            node=spec.key,
+            object_type=spec.object_type,
+        )
+
+    async def _process_object(self, spec: ObjectSpec) -> None:
+        try:
+            payload = self._resolve_payload(spec)
+        except UnresolvedObjectError as exc:
+            if self.mode is ExecutionMode.PREVALIDATE:
+                self._store_result(
+                    ObjectResult(
+                        key=spec.key,
+                        object_type=spec.object_type,
+                        action=Action.BLOCKED,
+                        external_id=None,
+                        blocked_by=(exc.object_key,),
+                    )
+                )
+                return
+            raise
+
+        existing = await self._discover(spec, payload)
+        if existing is not None:
+            await self._reconcile_existing(spec, payload, existing)
+        else:
+            await self._create(spec, payload)
 
 
 class Engine:

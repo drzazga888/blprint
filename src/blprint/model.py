@@ -13,8 +13,8 @@ class Ref:
     Paths support:
 
     * ``inputs.<field>`` - a validated recipe input.
-    * ``objects.<key>.<field>`` - a result field of another object
-      (e.g. ``objects.epic.id``).
+    * ``objects.<key>.id`` - external id of another object (e.g.
+      ``objects.epic.id``).
     * ``<computed>[.<path>]`` - the value of a computed node, optionally
       traversed through nested mappings/attributes.
     """
@@ -61,11 +61,7 @@ class Validation:
 
     name: str
     fn: Callable[..., Any]
-    deps: tuple[str | Ref, ...] = ()
     message: str | None = None
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "deps", tuple(self.deps))
 
 
 @dataclass(frozen=True)
@@ -76,16 +72,13 @@ class ObjectSpec:
     object_type: str
     fields: Mapping[str, Any]
     deps: tuple[str | Ref, ...] = ()
-    match: Mapping[str, Any] | None = None
     lookup_fields: tuple[str, ...] | None = None
     compare_fields: tuple[str, ...] | None = None
-    ignore_fields: tuple[str, ...] = ()
     normalize: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None
     update_payload: Literal["full", "changes"] = "full"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "deps", tuple(self.deps))
-        object.__setattr__(self, "ignore_fields", tuple(self.ignore_fields))
         if self.lookup_fields is not None:
             object.__setattr__(self, "lookup_fields", tuple(self.lookup_fields))
         if self.compare_fields is not None:

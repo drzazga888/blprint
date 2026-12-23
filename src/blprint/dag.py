@@ -181,38 +181,10 @@ def build_graph(recipe: Recipe) -> Graph:
                 computed_names=computed_names,
                 object_keys=object_keys,
             )
-        if spec.match is not None:
-            for dep in extract_dependencies(spec.match):
-                _add_dep(
-                    deps,
-                    dep,
-                    source=source,
-                    computed_names=computed_names,
-                    object_keys=object_keys,
-                )
         full[node] = deps
         for kind, dep_name in deps:
             if kind == "object":
                 object_deps[key].add(dep_name)
-
-    for validation in recipe.validations:
-        source = f"Validation {validation.name!r}"
-        for entry in validation.deps:
-            dep = _resolve_dep_spec(
-                entry,
-                source=source,
-                computed_names=computed_names,
-                object_keys=object_keys,
-                allow_objects=False,
-            )
-            if dep is not None:
-                _add_dep(
-                    set(),
-                    dep,
-                    source=source,
-                    computed_names=computed_names,
-                    object_keys=object_keys,
-                )
 
     _detect_cycles(full)
     return Graph(full=full, computed_deps=computed_deps, object_deps=object_deps)

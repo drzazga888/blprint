@@ -8,17 +8,18 @@ Design rationale lives in [`architecture-decisions.md`](architecture-decisions.m
 
 ## Features
 
-- **Recipes as layers:** typed/validated inputs, async computed values,
+- **Recipes as layers:** validated inputs, async computed values,
   validations, object specifications, and lifecycle hooks.
 - **Dependency DAG:** explicit `deps` plus automatic discovery from `Ref` and
   `${...}` templates. Cycles and unknown dependencies are reported before any
   I/O. Independent computed values and objects run concurrently with `asyncio`.
-- **Stateless upsert:** objects are matched by `match`/`lookup_fields` or by
-  ids from a previous report; existing objects are read and compared before
-  updating, so unchanged objects are not written.
-- **Safe partial runs:** mutations abort on the first error, but `RunReport`
-  keeps the ids of already created/updated objects. The report is serializable
-  and can be passed back as `previous_report` to resume safely.
+- **Stateless upsert:** objects are matched by `lookup_fields` or by ids from a
+  previous report; existing objects are read and compared before updating, so
+  unchanged objects are not written.
+- **Safe partial runs:** mutations stop on the first error after in-flight
+  mutations finish, and `RunReport` keeps the ids of created/updated objects.
+  The report is JSON-safe and can be passed back as `previous_report` to
+  resume safely.
 - **Execution modes:** `VALIDATE` (inputs/computed/validations only),
   `PREVALIDATE` (adds lookup/get_current and produces a plan without
   mutations), and `APPLY`.
@@ -107,13 +108,11 @@ asyncio.run(run_example())
 
 `Recipe.inputs_schema` may be:
 
-- a `typing.TypedDict` (required/optional keys and simple type checks),
-- a dataclass type,
-- an object with `model_validate(data)` (e.g. a Pydantic model),
-- a callable receiving the raw mapping and returning the normalized inputs
+- a dataclass type (constructed with the input mapping), or
+- a callable receiving the raw mapping and returning normalized inputs
   (or `None` to keep the mapping).
 
-Invalid inputs stop the run with an `input_invalid` report error.
+Invalid or non-mapping inputs stop the run with an `input_invalid` error.
 
 ### Computed values
 
@@ -125,7 +124,7 @@ executed as a parallel DAG. Computed nodes cannot depend on objects.
 ### References and templates
 
 `Ref("path")` and strings containing `${path}` are resolved recursively in
-object fields and `match` mappings:
+object fields:
 
 - `inputs.field` — validated input,
 - `objects.<key>.id` — external id of another object (adds an object DAG edge),
@@ -133,16 +132,16 @@ object fields and `match` mappings:
 
 A string that consists solely of `${path}` keeps the referenced value's type;
 mixed strings interpolate with `str()`. Any `Ref`/template creates dependency
-edges automatically.
+edges automatically. Only `objects.<key>.id` is supported for object results.
 
 ### Objects and diffing
 
 `ObjectSpec(key, object_type, fields, ...)` defines objects to reconcile:
 
-- `match` or `lookup_fields` select fields used for discovery via
-  `TargetPort.lookup`.
-- `compare_fields`, `ignore_fields`, and `normalize` control how desired and
-  current states are compared.
+- `lookup_fields` selects fields from the resolved payload used for discovery
+  via `TargetPort.lookup`.
+- `compare_fields` and `normalize` control how desired and current states are
+  compared. By default all desired fields are compared.
 - `update_payload="full"` (default) sends the whole desired payload;
   `"changes"` sends only changed fields.
 - Existing objects with no changes produce `Action.UNCHANGED` and no write.
@@ -155,11 +154,17 @@ edges automatically.
 | `ExecutionMode.PREVALIDATE` | yes | lookup/get_current | no (plans only) |
 | `ExecutionMode.APPLY` | yes | yes | create/update |
 
+In `PREVALIDATE`, an object whose payload references the future id of a
+planned-create object is reported as `Action.BLOCKED` with `blocked_by`, rather
+than being planned with a fake `None` id.
+
 ### Reports and resume
 
-`Engine.run(...)` always returns a `RunReport` (`ok`, `errors`, `objects`,
-`object_ids`, `phase`, `status`). On failure, completed objects remain in the
-report. Serialize with `report.to_dict()` and resume with:
+`Engine.run(...)` always returns a `RunReport` (`ok`, `errors`, `warnings`,
+`objects`, `object_ids`, `stage`, `status`). On failure, completed objects
+remain in the report. Serialize with `report.to_dict()` (JSON-safe values;
+payload/current snapshots are omitted unless `include_payload=True` /
+`include_current=True`) and resume with:
 
 ```python
 report = await engine.run(recipe, inputs, previous_report=previous_report)
@@ -175,6 +180,10 @@ lookup or created.
 `before_mutation(ctx, spec, payload)`, `after_mutation(ctx, spec, result)`, and
 `on_error(ctx, error)`. Hooks may be sync or async. `before_mutation` may
 return a replacement payload mapping.
+
+`before_run` and `before_mutation` failures abort the run. `after_mutation` and
+`after_run` failures are reported in `report.warnings` without failing the run
+or aborting subsequent objects.
 
 ### Target adapter
 
@@ -194,5 +203,8 @@ Retry, rate limiting, and vendor error mapping belong in adapter wrappers.
 ## Development
 
 ```bash
-PYTHONPATH=src python -m unittest discover -s tests -v
+uv run --group dev pytest
 ```
+
+Tests use `pytest` with `pytest-asyncio` (async mode is enabled in
+`pyproject.toml`).

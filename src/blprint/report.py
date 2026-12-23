@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping as MappingABC
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -23,7 +25,7 @@ class RunStatus(str, Enum):
     FAILED = "failed"
 
 
-class Phase(str, Enum):
+class Stage(str, Enum):
     INPUTS = "inputs"
     COMPUTED = "computed"
     VALIDATIONS = "validations"
@@ -38,6 +40,26 @@ class Action(str, Enum):
     UNCHANGED = "unchanged"
     PLANNED_CREATE = "planned_create"
     PLANNED_UPDATE = "planned_update"
+    BLOCKED = "blocked"
+
+
+def _json_safe(value: Any) -> Any:
+    """Convert arbitrary values into JSON-compatible primitives."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, Enum):
+        return _json_safe(value.value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, str):
+        return value
+    if isinstance(value, MappingABC):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_json_safe(item) for item in value]
+    return str(value)
 
 
 @dataclass
@@ -49,20 +71,33 @@ class ObjectResult:
     changes: dict[str, FieldChange] = field(default_factory=dict)
     payload: Any = None
     current: Any = None
+    blocked_by: tuple[str, ...] = ()
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
+    def to_dict(
+        self,
+        *,
+        include_payload: bool = False,
+        include_current: bool = False,
+    ) -> dict[str, Any]:
+        data: dict[str, Any] = {
             "key": self.key,
             "object_type": self.object_type,
             "action": self.action.value,
             "external_id": self.external_id,
             "changes": {
-                name: {"before": change.before, "after": change.after}
+                name: {
+                    "before": _json_safe(change.before),
+                    "after": _json_safe(change.after),
+                }
                 for name, change in self.changes.items()
             },
-            "payload": self.payload,
-            "current": self.current,
+            "blocked_by": list(self.blocked_by),
         }
+        if include_payload:
+            data["payload"] = _json_safe(self.payload)
+        if include_current:
+            data["current"] = _json_safe(self.current)
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ObjectResult":
@@ -80,6 +115,7 @@ class ObjectResult:
             changes=changes,
             payload=data.get("payload"),
             current=data.get("current"),
+            blocked_by=tuple(data.get("blocked_by") or ()),
         )
 
 
@@ -87,7 +123,7 @@ class ObjectResult:
 class RunError:
     code: str
     message: str
-    phase: Phase | None = None
+    stage: Stage | None = None
     node: str | None = None
     object_type: str | None = None
     details: dict[str, Any] = field(default_factory=dict)
@@ -96,19 +132,19 @@ class RunError:
         return {
             "code": self.code,
             "message": self.message,
-            "phase": self.phase.value if self.phase is not None else None,
+            "stage": self.stage.value if self.stage is not None else None,
             "node": self.node,
             "object_type": self.object_type,
-            "details": self.details,
+            "details": _json_safe(self.details),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RunError":
-        phase = data.get("phase")
+        stage = data.get("stage")
         return cls(
             code=data["code"],
             message=data["message"],
-            phase=Phase(phase) if phase is not None else None,
+            stage=Stage(stage) if stage is not None else None,
             node=data.get("node"),
             object_type=data.get("object_type"),
             details=dict(data.get("details") or {}),
@@ -122,10 +158,10 @@ class RunReport:
     recipe: str
     mode: ExecutionMode = ExecutionMode.APPLY
     status: RunStatus = RunStatus.OK
-    phase: Phase = Phase.INPUTS
+    stage: Stage = Stage.INPUTS
     objects: dict[str, ObjectResult] = field(default_factory=dict)
     errors: list[RunError] = field(default_factory=list)
-    metadata: dict[str, Any] = field(default_factory=dict)
+    warnings: list[RunError] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -144,18 +180,27 @@ class RunReport:
         if not self.ok:
             raise ExecutionError(self)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(
+        self,
+        *,
+        include_payload: bool = False,
+        include_current: bool = False,
+    ) -> dict[str, Any]:
         return {
             "version": 1,
             "recipe": self.recipe,
             "mode": self.mode.value,
             "status": self.status.value,
-            "phase": self.phase.value,
+            "stage": self.stage.value,
             "objects": {
-                key: result.to_dict() for key, result in self.objects.items()
+                key: result.to_dict(
+                    include_payload=include_payload,
+                    include_current=include_current,
+                )
+                for key, result in self.objects.items()
             },
             "errors": [error.to_dict() for error in self.errors],
-            "metadata": dict(self.metadata),
+            "warnings": [warning.to_dict() for warning in self.warnings],
         }
 
     @classmethod
@@ -164,7 +209,7 @@ class RunReport:
             recipe=data["recipe"],
             mode=ExecutionMode(data.get("mode", ExecutionMode.APPLY.value)),
             status=RunStatus(data.get("status", RunStatus.OK.value)),
-            phase=Phase(data.get("phase", Phase.INPUTS.value)),
+            stage=Stage(data.get("stage", Stage.INPUTS.value)),
             objects={
                 key: ObjectResult.from_dict(value)
                 for key, value in (data.get("objects") or {}).items()
@@ -173,14 +218,17 @@ class RunReport:
                 RunError.from_dict(error)
                 for error in (data.get("errors") or [])
             ],
-            metadata=dict(data.get("metadata") or {}),
+            warnings=[
+                RunError.from_dict(warning)
+                for warning in (data.get("warnings") or [])
+            ],
         )
 
 
 __all__ = [
     "ExecutionMode",
     "RunStatus",
-    "Phase",
+    "Stage",
     "Action",
     "ObjectResult",
     "RunError",

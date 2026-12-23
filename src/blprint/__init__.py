@@ -12,6 +12,7 @@ from .errors import (
     RecipeError,
     ResolutionError,
     TargetError,
+    UnresolvedObjectError,
     ValidationError,
 )
 from .model import (
@@ -29,10 +30,10 @@ from .report import (
     Action,
     ExecutionMode,
     ObjectResult,
-    Phase,
     RunError,
     RunReport,
     RunStatus,
+    Stage,
 )
 from .testing import InMemoryTarget
 
@@ -56,7 +57,7 @@ __all__ = [
     "InMemoryTarget",
     "ExecutionMode",
     "RunStatus",
-    "Phase",
+    "Stage",
     "Action",
     "RunReport",
     "ObjectResult",
@@ -70,5 +71,6 @@ __all__ = [
     "TargetError",
     "HookError",
     "ResolutionError",
+    "UnresolvedObjectError",
     "ExecutionError",
 ]

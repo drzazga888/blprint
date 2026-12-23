@@ -6,6 +6,7 @@ import re
 from collections.abc import Mapping as MappingABC
 from typing import Any, Mapping
 
+from .errors import DependencyError
 from .model import Ref
 
 TEMPLATE_RE = re.compile(
@@ -24,11 +25,13 @@ def parse_ref_path(path: str) -> tuple[str, str] | None:
     if root == "inputs":
         return None
     if root == "objects":
-        if len(parts) < 2 or not parts[1]:
-            raise ValueError(f"Invalid object reference path: {path!r}")
+        if len(parts) != 3 or parts[2] != "id" or not parts[1]:
+            raise DependencyError(
+                "Object references must use the form objects.<key>.id"
+            )
         return ("object", parts[1])
     if not root:
-        raise ValueError(f"Invalid reference path: {path!r}")
+        raise DependencyError(f"Invalid reference path: {path!r}")
     return ("computed", root)
 
 

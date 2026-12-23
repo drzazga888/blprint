@@ -37,6 +37,12 @@ class InMemoryTarget:
                 result[ext_id] = copy.deepcopy(data)
         return result
 
+    def clear(self) -> None:
+        """Remove all records and recorded calls."""
+        self._records.clear()
+        self.calls.clear()
+        self._counter = 0
+
     def call_count(self, operation: str) -> int:
         return sum(1 for call in self.calls if call[0] == operation)
 

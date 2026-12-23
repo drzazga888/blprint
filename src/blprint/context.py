@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from .errors import ResolutionError
+from .errors import ResolutionError, UnresolvedObjectError
 from .resolve import resolve_value
 
 
@@ -60,40 +60,23 @@ class Context:
                 return self.inputs
             return _traverse(self.inputs, parts[1:], path)
         if root == "objects":
-            if len(parts) < 2:
-                raise ResolutionError(f"Invalid object reference {path!r}")
+            if len(parts) != 3 or parts[2] != "id":
+                raise ResolutionError(
+                    "Object references must use the form objects.<key>.id"
+                )
             key = parts[1]
             if key not in self.objects:
                 raise ResolutionError(
                     f"Cannot resolve {path!r}: object {key!r} has not been processed"
                 )
             result = self.objects[key]
-            if len(parts) == 2:
-                return result
-            field = parts[1 + 1]
-            if field == "id":
-                if result.external_id is None:
-                    if self.allow_missing_object_ids:
-                        current = None
-                    else:
-                        raise ResolutionError(
-                            f"Cannot resolve {path!r}: object {key!r} has no external id"
-                        )
-                else:
-                    current = result.external_id
-                return _traverse(current, parts[3:], path)
-            fields = {
-                "exists": result.external_id is not None,
-                "action": result.action.value,
-                "payload": result.payload,
-                "current": result.current,
-            }
-            if field not in fields:
+            if result.external_id is None:
+                if self.allow_missing_object_ids:
+                    raise UnresolvedObjectError(key)
                 raise ResolutionError(
-                    f"Cannot resolve {path!r}: unknown object result field {field!r}"
+                    f"Cannot resolve {path!r}: object {key!r} has no external id"
                 )
-            current = fields[field]
-            return _traverse(current, parts[3:], path)
+            return result.external_id
         if root not in self.computed:
             raise ResolutionError(
                 f"Cannot resolve {path!r}: computed value {root!r} is not available"
