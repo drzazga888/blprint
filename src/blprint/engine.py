@@ -8,7 +8,7 @@ import inspect
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
-from .context import Context
+from .context import Context, has_planned_id
 from .dag import build_graph
 from .errors import (
     CycleError,
@@ -130,6 +130,59 @@ async def _run_dag(
         raise first_error
 
 
+async def _run_dag_collect(
+    deps: Mapping[str, set[str]],
+    runner: Callable[[str], Awaitable[Any]],
+) -> list[_NodeFailure]:
+    """Run independent nodes in parallel, collecting all node failures.
+
+    Nodes whose dependencies failed are skipped because their inputs are
+    unavailable. All other independent branches still run to completion.
+    """
+    pending = set(deps)
+    done: set[str] = set()
+    failed: set[str] = set()
+    failures: dict[str, _NodeFailure] = {}
+    running: dict[asyncio.Future[Any], str] = {}
+
+    while pending or running:
+        blocked = {
+            node
+            for node in pending
+            if deps.get(node, set()) & failed
+        }
+        if blocked:
+            pending -= blocked
+            failed |= blocked
+        ready = sorted(
+            node for node in pending if deps.get(node, set()) <= done
+        )
+        for node in ready:
+            pending.remove(node)
+            running[asyncio.ensure_future(runner(node))] = node
+        if not running:
+            break
+        finished, _ = await asyncio.wait(
+            running.keys(), return_when=asyncio.FIRST_COMPLETED
+        )
+        for task in finished:
+            node = running.pop(task)
+            if task.cancelled():
+                continue
+            exc = task.exception()
+            if exc is None:
+                done.add(node)
+                continue
+            failure = (
+                exc
+                if isinstance(exc, _NodeFailure)
+                else _NodeFailure("object", node, exc)
+            )
+            failures[node] = failure
+            failed.add(node)
+    return [failures[node] for node in sorted(failures)]
+
+
 def _extract_known_ids(previous: Any) -> dict[str, str]:
     if previous is None:
         return {}
@@ -208,6 +261,20 @@ def _compute_changes(
     return changes, desired_norm, current_norm
 
 
+@dataclasses.dataclass
+class _PreparedObject:
+    """Non-mutating preflight result for one object."""
+
+    spec: ObjectSpec
+    deferred: bool = False
+    unchanged: ObjectResult | None = None
+    existing: TargetRecord | None = None
+    current: dict[str, Any] | None = None
+    changes: dict[str, FieldChange] | None = None
+    mutation_action: Action | None = None
+    mutation_payload: dict[str, Any] | None = None
+
+
 class _Run:
     def __init__(
         self,
@@ -224,6 +291,7 @@ class _Run:
         self.ctx.report = self.report
         self.known_ids = _extract_known_ids(previous_report)
         self.specs: dict[str, ObjectSpec] = {}
+        self.prepared: dict[str, _PreparedObject] = {}
 
     def _fail(
         self,
@@ -428,13 +496,53 @@ class _Run:
             )
 
         self.report.stage = Stage.OBJECTS
-        self.ctx.allow_missing_object_ids = self.mode is ExecutionMode.PLAN
         self.specs = {spec.key: spec for spec in self.recipe.objects}
 
-        async def run_object(key: str) -> None:
+        async def run_plan_object(key: str) -> None:
             spec = self.specs[key]
             try:
-                await self._process_object(spec)
+                await self._plan_object(spec)
+            except _NodeFailure:
+                raise
+            except Exception as exc:
+                raise _NodeFailure("object", key, exc) from exc
+
+        if self.mode is ExecutionMode.PLAN:
+            self.ctx.allow_missing_object_ids = True
+            failures = await _run_dag_collect(
+                graph.object_deps, run_plan_object
+            )
+            if failures:
+                return self._fail_nodes(failures)
+            return await self._finish()
+
+        # APPLY phase 1: run every non-mutating check across the object DAG,
+        # collecting all errors before any create/update is performed.
+        self.ctx.allow_missing_object_ids = False
+        self.ctx.use_planned_placeholders = True
+
+        async def run_preflight_object(key: str) -> None:
+            spec = self.specs[key]
+            try:
+                self.prepared[key] = await self._preflight_object(spec)
+            except _NodeFailure:
+                raise
+            except Exception as exc:
+                raise _NodeFailure("object", key, exc) from exc
+
+        failures = await _run_dag_collect(
+            graph.object_deps, run_preflight_object
+        )
+        if failures:
+            return self._fail_nodes(failures)
+
+        # APPLY phase 2: only mutate once preflight is completely clean.
+        self.ctx.use_planned_placeholders = False
+
+        async def run_apply_object(key: str) -> None:
+            spec = self.specs[key]
+            try:
+                await self._apply_prepared_object(self.prepared[key])
             except _NodeFailure:
                 raise
             except Exception as exc:
@@ -442,37 +550,46 @@ class _Run:
 
         try:
             await _run_dag(
-                graph.object_deps, run_object, drain_on_error=True
+                graph.object_deps, run_apply_object, drain_on_error=True
             )
         except _NodeFailure as failure:
-            cause = failure.cause
-            spec = self.specs.get(failure.key)
-            object_type = spec.object_type if spec is not None else None
-            details: dict[str, Any] = {"error_type": type(cause).__name__}
-            if isinstance(cause, HookError):
-                code = "hook_error"
-                details["hook"] = cause.hook
-            elif isinstance(cause, TargetError):
-                code = "target_error"
-                details["operation"] = cause.operation
-                if cause.external_id is not None:
-                    details["external_id"] = cause.external_id
-            elif isinstance(cause, ResolutionError):
-                code = "resolution_failed"
-            elif isinstance(cause, RecipeError):
-                code = "invalid_recipe"
-            else:
-                code = "object_failed"
-            return self._fail(
-                code,
-                f"Object {failure.key!r} failed: {cause}",
-                stage=Stage.OBJECTS,
-                node=failure.key,
-                object_type=object_type,
-                details=details,
-            )
+            return self._fail_nodes([failure])
 
         return await self._finish()
+
+    def _fail_nodes(self, failures: list[_NodeFailure]) -> RunReport:
+        for failure in failures:
+            self.report.errors.append(self._failure_to_error(failure))
+        self.report.status = RunStatus.FAILED
+        return self.report
+
+    def _failure_to_error(self, failure: _NodeFailure) -> RunError:
+        cause = failure.cause
+        spec = self.specs.get(failure.key)
+        object_type = spec.object_type if spec is not None else None
+        details: dict[str, Any] = {"error_type": type(cause).__name__}
+        if isinstance(cause, HookError):
+            code = "hook_error"
+            details["hook"] = cause.hook
+        elif isinstance(cause, TargetError):
+            code = "target_error"
+            details["operation"] = cause.operation
+            if cause.external_id is not None:
+                details["external_id"] = cause.external_id
+        elif isinstance(cause, ResolutionError):
+            code = "resolution_failed"
+        elif isinstance(cause, RecipeError):
+            code = "invalid_recipe"
+        else:
+            code = "object_failed"
+        return RunError(
+            code=code,
+            message=f"Object {failure.key!r} failed: {cause}",
+            stage=Stage.OBJECTS,
+            node=failure.key,
+            object_type=object_type,
+            details=details,
+        )
 
     async def _finish(self) -> RunReport:
         self.report.stage = Stage.DONE
@@ -540,57 +657,41 @@ class _Run:
                 )
         return existing
 
-    async def _reconcile_existing(
+    def _build_update_payload(
         self,
         spec: ObjectSpec,
-        payload: dict[str, Any],
-        existing: TargetRecord,
-    ) -> None:
-        current_data = dict(existing.data)
-        changes, _, _ = _compute_changes(spec, payload, current_data)
-        if not changes:
-            self._store_result(
-                ObjectResult(
-                    key=spec.key,
-                    object_type=spec.object_type,
-                    action=Action.UNCHANGED,
-                    external_id=existing.id,
-                    changes={},
-                    payload=payload,
-                    current=current_data,
-                )
-            )
-            return
-        if self.mode is ExecutionMode.PLAN:
-            self._store_result(
-                ObjectResult(
-                    key=spec.key,
-                    object_type=spec.object_type,
-                    action=Action.PLANNED_UPDATE,
-                    external_id=existing.id,
-                    changes=changes,
-                    payload=payload,
-                    current=current_data,
-                )
-            )
-            return
-
+        payload: Mapping[str, Any],
+        changes: Mapping[str, FieldChange],
+    ) -> dict[str, Any]:
         if spec.update_payload == "changes":
-            update_payload: dict[str, Any] = {
+            return {
                 name: payload[name] for name in changes if name in payload
             }
-        else:
-            update_payload = dict(payload)
+        return dict(payload)
+
+    async def _before_mutation(
+        self, spec: ObjectSpec, payload: dict[str, Any]
+    ) -> dict[str, Any]:
         changed = await self._invoke_hook(
-            "before_mutation", self.ctx, spec, update_payload
+            "before_mutation", self.ctx, spec, payload
         )
-        if changed is not None:
-            if not isinstance(changed, Mapping):
-                raise HookError(
-                    "before_mutation",
-                    TypeError("before_mutation must return a mapping or None"),
-                )
-            update_payload = dict(changed)
+        if changed is None:
+            return payload
+        if not isinstance(changed, Mapping):
+            raise HookError(
+                "before_mutation",
+                TypeError("before_mutation must return a mapping or None"),
+            )
+        return dict(changed)
+
+    async def _perform_update(
+        self,
+        spec: ObjectSpec,
+        existing: TargetRecord,
+        changes: dict[str, FieldChange],
+        update_payload: dict[str, Any],
+        current_data: dict[str, Any],
+    ) -> None:
         record = await self._target_call(
             "update",
             "update",
@@ -627,39 +728,9 @@ class _Run:
             object_type=spec.object_type,
         )
 
-    async def _create(
-        self, spec: ObjectSpec, payload: dict[str, Any]
+    async def _perform_create(
+        self, spec: ObjectSpec, create_payload: dict[str, Any]
     ) -> None:
-        if self.mode is ExecutionMode.PLAN:
-            _, desired_norm, _ = _compute_changes(spec, payload, {})
-            changes = {
-                name: FieldChange(before=None, after=value)
-                for name, value in desired_norm.items()
-            }
-            self._store_result(
-                ObjectResult(
-                    key=spec.key,
-                    object_type=spec.object_type,
-                    action=Action.PLANNED_CREATE,
-                    external_id=None,
-                    changes=changes,
-                    payload=payload,
-                    current=None,
-                )
-            )
-            return
-
-        create_payload = dict(payload)
-        changed = await self._invoke_hook(
-            "before_mutation", self.ctx, spec, create_payload
-        )
-        if changed is not None:
-            if not isinstance(changed, Mapping):
-                raise HookError(
-                    "before_mutation",
-                    TypeError("before_mutation must return a mapping or None"),
-                )
-            create_payload = dict(changed)
         record = await self._target_call(
             "create",
             "create",
@@ -696,28 +767,186 @@ class _Run:
             object_type=spec.object_type,
         )
 
-    async def _process_object(self, spec: ObjectSpec) -> None:
+    async def _plan_object(self, spec: ObjectSpec) -> None:
         try:
             payload = self._resolve_payload(spec)
         except UnresolvedObjectError as exc:
-            if self.mode is ExecutionMode.PLAN:
+            self._store_result(
+                ObjectResult(
+                    key=spec.key,
+                    object_type=spec.object_type,
+                    action=Action.BLOCKED,
+                    external_id=None,
+                    blocked_by=(exc.object_key,),
+                )
+            )
+            return
+
+        existing = await self._discover(spec, payload)
+        if existing is not None:
+            current_data = dict(existing.data)
+            changes, _, _ = _compute_changes(spec, payload, current_data)
+            if not changes:
                 self._store_result(
                     ObjectResult(
                         key=spec.key,
                         object_type=spec.object_type,
-                        action=Action.BLOCKED,
-                        external_id=None,
-                        blocked_by=(exc.object_key,),
+                        action=Action.UNCHANGED,
+                        external_id=existing.id,
+                        changes={},
+                        payload=payload,
+                        current=current_data,
                     )
                 )
                 return
-            raise
+            self._store_result(
+                ObjectResult(
+                    key=spec.key,
+                    object_type=spec.object_type,
+                    action=Action.PLANNED_UPDATE,
+                    external_id=existing.id,
+                    changes=changes,
+                    payload=payload,
+                    current=current_data,
+                )
+            )
+            return
+
+        _, desired_norm, _ = _compute_changes(spec, payload, {})
+        changes = {
+            name: FieldChange(before=None, after=value)
+            for name, value in desired_norm.items()
+        }
+        self._store_result(
+            ObjectResult(
+                key=spec.key,
+                object_type=spec.object_type,
+                action=Action.PLANNED_CREATE,
+                external_id=None,
+                changes=changes,
+                payload=payload,
+                current=None,
+            )
+        )
+
+    async def _preflight_object(self, spec: ObjectSpec) -> _PreparedObject:
+        payload = self._resolve_payload(spec)
+        if has_planned_id(payload):
+            # Full discovery/diff/normalization is deferred until real parent
+            # ids exist in the apply phase; resolution and lookup_fields were
+            # already validated by _resolve_payload above.
+            self.ctx.objects[spec.key] = ObjectResult(
+                key=spec.key,
+                object_type=spec.object_type,
+                action=Action.PLANNED_CREATE,
+                external_id=None,
+                payload=payload,
+            )
+            return _PreparedObject(spec=spec, deferred=True)
 
         existing = await self._discover(spec, payload)
         if existing is not None:
-            await self._reconcile_existing(spec, payload, existing)
-        else:
-            await self._create(spec, payload)
+            current_data = dict(existing.data)
+            changes, _, _ = _compute_changes(spec, payload, current_data)
+            if not changes:
+                result = ObjectResult(
+                    key=spec.key,
+                    object_type=spec.object_type,
+                    action=Action.UNCHANGED,
+                    external_id=existing.id,
+                    changes={},
+                    payload=payload,
+                    current=current_data,
+                )
+                self.ctx.objects[spec.key] = result
+                return _PreparedObject(spec=spec, unchanged=result)
+            update_payload = self._build_update_payload(
+                spec, payload, changes
+            )
+            update_payload = await self._before_mutation(spec, update_payload)
+            self.ctx.objects[spec.key] = ObjectResult(
+                key=spec.key,
+                object_type=spec.object_type,
+                action=Action.PLANNED_UPDATE,
+                external_id=existing.id,
+                changes=changes,
+                payload=payload,
+                current=current_data,
+            )
+            return _PreparedObject(
+                spec=spec,
+                existing=existing,
+                current=current_data,
+                changes=changes,
+                mutation_action=Action.UPDATED,
+                mutation_payload=update_payload,
+            )
+
+        create_payload = await self._before_mutation(spec, dict(payload))
+        self.ctx.objects[spec.key] = ObjectResult(
+            key=spec.key,
+            object_type=spec.object_type,
+            action=Action.PLANNED_CREATE,
+            external_id=None,
+            payload=payload,
+        )
+        return _PreparedObject(
+            spec=spec,
+            mutation_action=Action.CREATED,
+            mutation_payload=create_payload,
+        )
+
+    async def _apply_object(self, spec: ObjectSpec) -> None:
+        payload = self._resolve_payload(spec)
+        existing = await self._discover(spec, payload)
+        if existing is not None:
+            current_data = dict(existing.data)
+            changes, _, _ = _compute_changes(spec, payload, current_data)
+            if not changes:
+                self._store_result(
+                    ObjectResult(
+                        key=spec.key,
+                        object_type=spec.object_type,
+                        action=Action.UNCHANGED,
+                        external_id=existing.id,
+                        changes={},
+                        payload=payload,
+                        current=current_data,
+                    )
+                )
+                return
+            update_payload = self._build_update_payload(spec, payload, changes)
+            update_payload = await self._before_mutation(spec, update_payload)
+            await self._perform_update(
+                spec, existing, changes, update_payload, current_data
+            )
+            return
+        create_payload = await self._before_mutation(spec, dict(payload))
+        await self._perform_create(spec, create_payload)
+
+    async def _apply_prepared_object(self, prepared: _PreparedObject) -> None:
+        spec = prepared.spec
+        if prepared.deferred:
+            await self._apply_object(spec)
+            return
+        if prepared.unchanged is not None:
+            self._store_result(prepared.unchanged)
+            return
+        if prepared.mutation_action is Action.UPDATED:
+            assert prepared.existing is not None
+            assert prepared.changes is not None
+            assert prepared.mutation_payload is not None
+            assert prepared.current is not None
+            await self._perform_update(
+                spec,
+                prepared.existing,
+                prepared.changes,
+                prepared.mutation_payload,
+                prepared.current,
+            )
+            return
+        assert prepared.mutation_payload is not None
+        await self._perform_create(spec, prepared.mutation_payload)
 
 
 class Engine:

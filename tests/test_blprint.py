@@ -492,6 +492,194 @@ async def test_plan_requires_target() -> None:
     assert report.errors[0].code == "target_missing"
 
 
+async def test_plan_collects_independent_object_errors(target) -> None:
+    recipe = Recipe(
+        name="plan-errors",
+        objects=(
+            ObjectSpec(
+                key="a",
+                object_type="o",
+                fields={"name": Ref("inputs.missing_a")},
+            ),
+            ObjectSpec(
+                key="b",
+                object_type="o",
+                fields={"name": Ref("inputs.missing_b")},
+            ),
+        ),
+    )
+    report = await _run(recipe, {}, target, mode=ExecutionMode.PLAN)
+    assert not report.ok
+    assert [error.node for error in report.errors] == ["a", "b"]
+    assert all(
+        error.code == "resolution_failed" for error in report.errors
+    )
+    assert target.call_count("create") == 0
+    assert target.call_count("update") == 0
+
+
+async def test_apply_preflight_blocks_all_writes_on_object_error(target) -> None:
+    recipe = Recipe(
+        name="preflight-error",
+        objects=(
+            ObjectSpec(
+                key="good",
+                object_type="good",
+                fields={"name": "x"},
+            ),
+            ObjectSpec(
+                key="bad",
+                object_type="bad",
+                fields={"name": Ref("inputs.missing")},
+            ),
+        ),
+    )
+    report = await _run(recipe, {}, target)
+    assert not report.ok
+    assert report.status == RunStatus.FAILED
+    assert report.stage == Stage.OBJECTS
+    assert len(report.errors) == 1
+    assert report.errors[0].code == "resolution_failed"
+    assert report.errors[0].node == "bad"
+    assert target.call_count("create") == 0
+    assert target.call_count("update") == 0
+    assert report.objects == {}
+
+
+async def test_apply_preflight_collects_independent_object_errors(target) -> None:
+    recipe = Recipe(
+        name="preflight-many",
+        objects=(
+            ObjectSpec(
+                key="a",
+                object_type="o",
+                fields={"name": Ref("inputs.missing_a")},
+            ),
+            ObjectSpec(
+                key="b",
+                object_type="o",
+                fields={"name": Ref("inputs.missing_b")},
+            ),
+        ),
+    )
+    report = await _run(recipe, {}, target)
+    assert not report.ok
+    assert [error.node for error in report.errors] == ["a", "b"]
+    assert target.call_count("create") == 0
+
+
+async def test_apply_preflight_hook_failure_prevents_all_writes(target) -> None:
+    calls: list[str] = []
+
+    def before_mutation(ctx, spec, payload):
+        calls.append(spec.key)
+        if spec.key == "second":
+            raise ValueError("rejected by policy")
+
+    recipe = Recipe(
+        name="preflight-hook",
+        objects=(
+            ObjectSpec(key="first", object_type="o", fields={"name": "1"}),
+            ObjectSpec(key="second", object_type="o", fields={"name": "2"}),
+        ),
+        hooks=Hooks(before_mutation=before_mutation),
+    )
+    report = await _run(recipe, {}, target)
+    assert not report.ok
+    assert report.errors[0].code == "hook_error"
+    assert report.errors[0].node == "second"
+    assert "rejected by policy" in report.errors[0].message
+    assert set(calls) == {"first", "second"}
+    assert target.call_count("create") == 0
+    assert target.call_count("update") == 0
+
+
+async def test_apply_preflight_checks_placeholder_dependent_payload(
+    target,
+) -> None:
+    recipe = Recipe(
+        name="preflight-placeholder",
+        objects=(
+            ObjectSpec(
+                key="parent",
+                object_type="parent",
+                fields={"name": "Parent"},
+                lookup_fields=("name",),
+            ),
+            ObjectSpec(
+                key="child",
+                object_type="child",
+                fields={
+                    "name": "Child",
+                    "parent": Ref("objects.parent.id"),
+                    "broken": Ref("inputs.missing"),
+                },
+                lookup_fields=("name",),
+            ),
+        ),
+    )
+    report = await _run(recipe, {}, target)
+    assert not report.ok
+    assert report.errors[0].node == "child"
+    assert report.errors[0].code == "resolution_failed"
+    assert target.call_count("create") == 0
+    assert report.objects == {}
+
+
+async def test_apply_preflight_defers_dependent_hook_to_real_id(target) -> None:
+    seen: list[str] = []
+
+    def before_mutation(ctx, spec, payload):
+        if spec.key == "task":
+            seen.append(payload["epic"])
+
+    recipe = Recipe(
+        name="preflight-deferred-hook",
+        objects=(
+            ObjectSpec(
+                key="epic",
+                object_type="epic",
+                fields={"name": "Epic"},
+                lookup_fields=("name",),
+            ),
+            ObjectSpec(
+                key="task",
+                object_type="task",
+                fields={"name": "Task", "epic": Ref("objects.epic.id")},
+                lookup_fields=("name",),
+            ),
+        ),
+        hooks=Hooks(before_mutation=before_mutation),
+    )
+    report = await _run(recipe, {}, target)
+    assert report.ok, report.errors
+    epic_id = report.object_ids["epic"]
+    assert seen == [epic_id]
+    task_data = next(iter(target.records("task").values()))
+    assert task_data["epic"] == epic_id
+
+
+async def test_apply_preflight_reuses_discovery_reads(target) -> None:
+    target.seed("issue", {"key": "K", "summary": "Old"})
+    recipe = Recipe(
+        name="preflight-reuse",
+        objects=(
+            ObjectSpec(
+                key="issue",
+                object_type="issue",
+                fields={"key": "K", "summary": "New"},
+                lookup_fields=("key",),
+            ),
+        ),
+    )
+    report = await _run(recipe, {}, target)
+    assert report.ok, report.errors
+    assert report.objects["issue"].action == Action.UPDATED
+    assert target.call_count("lookup") == 1
+    assert target.call_count("get_current") == 0
+    assert target.call_count("update") == 1
+
+
 # --- Diffing --------------------------------------------------------------
 
 

@@ -8,6 +8,26 @@ from typing import Any
 from .errors import ResolutionError, UnresolvedObjectError
 from .resolve import resolve_value
 
+PLANNED_ID_PREFIX = "__blprint_planned_id__:"
+
+
+def planned_id(key: str) -> str:
+    return f"{PLANNED_ID_PREFIX}{key}"
+
+
+def has_planned_id(value: Any) -> bool:
+    """Return true if ``value`` contains a preflight planned-id placeholder."""
+    if isinstance(value, str):
+        return PLANNED_ID_PREFIX in value
+    if isinstance(value, Mapping):
+        return any(
+            has_planned_id(key) or has_planned_id(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(has_planned_id(item) for item in value)
+    return False
+
 
 def _traverse(current: Any, segments: list[str], original_path: str) -> Any:
     for segment in segments:
@@ -49,8 +69,11 @@ class Context:
         self.computed: dict[str, Any] = {}
         self.objects: dict[str, Any] = {}
         self.report: Any = None
-        # In PLAN mode, an object planned for creation has no external id yet.
+        # In PLAN, an object planned for creation has no external id yet.
         self.allow_missing_object_ids = False
+        # During APPLY preflight, missing ids are replaced with placeholders so
+        # dependent payloads can still be resolved and validated.
+        self.use_planned_placeholders = False
 
     def resolve_path(self, path: str) -> Any:
         parts = path.split(".")
@@ -71,6 +94,8 @@ class Context:
                 )
             result = self.objects[key]
             if result.external_id is None:
+                if self.use_planned_placeholders:
+                    return planned_id(key)
                 if self.allow_missing_object_ids:
                     raise UnresolvedObjectError(key)
                 raise ResolutionError(

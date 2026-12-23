@@ -50,7 +50,7 @@ This Python library is used for controlled creation and updating of objects in e
 ### ADR-009: Plan mode (read-only preview before mutation)
 - **Decision:** The engine supports a mode that stops execution just before the first `create`/`update` — after inputs, `computed`, validation, DAG construction, and discovery reads (`lookup`/`get_current`) have passed.
 - **Rationale:** Allows early detection of data, permission, or configuration errors without leaving partial objects in the target system.
-- **Consequences:** Clear separation of phases: `VALIDATE`, `PLAN`, `APPLY`.
+- **Consequences:** Clear separation of phases: `VALIDATE`, `PLAN`, `APPLY`. `APPLY` itself first runs a non-mutating preflight across the entire object DAG and starts writes only when preflight is clean; objects depending on planned new ids defer full discovery/diff to the apply phase.
 
 ## 3. Open questions / next steps
 - [ ] Selection of the final package name and `src/` structure.

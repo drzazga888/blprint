@@ -21,8 +21,9 @@ Design rationale lives in [`architecture-decisions.md`](architecture-decisions.m
   The report is JSON-safe and can be passed back as `previous_report` to
   resume safely.
 - **Execution modes:** `VALIDATE` (inputs/computed/validations only),
-  `PLAN` (adds lookup/get_current and produces a plan without
-  mutations), and `APPLY`.
+  `PLAN` (adds lookup/get_current and produces a plan without mutations), and
+  `APPLY` (two-phase: non-mutating preflight for the whole object DAG, then
+  writes only when preflight is clean).
 - **Ports and adapters:** core talks only to the `TargetPort` protocol. An
   `InMemoryTarget` fake is included for tests.
 - **No runtime dependencies** (Python 3.10+ standard library only).
@@ -156,7 +157,18 @@ edges automatically. Only `objects.<key>.id` is supported for object results.
 
 In `PLAN`, an object whose payload references the future id of a
 planned-create object is reported as `Action.BLOCKED` with `blocked_by`, rather
-than being planned with a fake `None` id.
+than being planned with a fake `None` id. Independent object errors are
+collected across the whole object DAG.
+
+In `APPLY`, non-mutating work runs as a preflight phase before the first write:
+payload resolution, discovery reads (`lookup`/`get_current`), diff/normalize,
+and `before_mutation` hooks run across the whole object DAG, and independent
+object errors are collected. Writes begin only if preflight is clean, and
+preflight reads/decisions are reused without repeating them. Objects whose
+payload references the planned id of a newly created parent are resolved with a
+temporary placeholder during preflight (so their field references and
+`lookup_fields` are still checked); their discovery, diff, and hook run in the
+apply phase once the real parent id exists.
 
 ### Reports and resume
 
@@ -181,9 +193,12 @@ lookup or created.
 `on_error(ctx, error)`. Hooks may be sync or async. `before_mutation` may
 return a replacement payload mapping.
 
-`before_run` and `before_mutation` failures abort the run. `after_mutation` and
-`after_run` failures are reported in `report.warnings` without failing the run
-or aborting subsequent objects.
+`before_run` and `before_mutation` failures abort the run. In `APPLY`,
+`before_mutation` runs during the preflight phase before any write, so it
+should be treated as pure validation/payload transformation (it is deferred to
+the apply phase for objects that reference a newly created parent id).
+`after_mutation` and `after_run` failures are reported in `report.warnings`
+without failing the run or aborting subsequent objects.
 
 ### Target adapter
 
