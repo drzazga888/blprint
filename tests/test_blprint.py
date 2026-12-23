@@ -420,13 +420,13 @@ async def test_validate_does_not_require_target() -> None:
     assert report.mode == ExecutionMode.VALIDATE
 
 
-async def test_prevalidate_reads_but_does_not_mutate(target) -> None:
+async def test_plan_reads_but_does_not_mutate(target) -> None:
     target.seed("issue", {"key": "K", "summary": "Old"})
     report = await _run(
         _mode_recipe(),
         {"key": "K", "title": "New"},
         target,
-        mode=ExecutionMode.PREVALIDATE,
+        mode=ExecutionMode.PLAN,
     )
     assert report.ok, report.errors
     assert target.call_count("create") == 0
@@ -442,10 +442,10 @@ async def test_prevalidate_reads_but_does_not_mutate(target) -> None:
     assert "epic" not in report.object_ids
 
 
-async def test_prevalidate_planned_update(target) -> None:
+async def test_plan_planned_update(target) -> None:
     target.seed("issue", {"key": "K", "summary": "Old"})
     recipe = Recipe(
-        name="prevalidate-update",
+        name="plan-update",
         objects=(
             ObjectSpec(
                 key="issue",
@@ -455,7 +455,7 @@ async def test_prevalidate_planned_update(target) -> None:
             ),
         ),
     )
-    report = await _run(recipe, {}, target, mode=ExecutionMode.PREVALIDATE)
+    report = await _run(recipe, {}, target, mode=ExecutionMode.PLAN)
     assert report.ok, report.errors
     assert report.objects["issue"].action == Action.PLANNED_UPDATE
     assert report.objects["issue"].external_id is not None
@@ -463,9 +463,9 @@ async def test_prevalidate_planned_update(target) -> None:
     assert target.call_count("update") == 0
 
 
-async def test_prevalidate_new_object(target) -> None:
+async def test_plan_new_object(target) -> None:
     recipe = Recipe(
-        name="prevalidate-new",
+        name="plan-new",
         objects=(
             ObjectSpec(
                 key="o",
@@ -475,18 +475,18 @@ async def test_prevalidate_new_object(target) -> None:
             ),
         ),
     )
-    report = await _run(recipe, {}, target, mode=ExecutionMode.PREVALIDATE)
+    report = await _run(recipe, {}, target, mode=ExecutionMode.PLAN)
     assert report.ok, report.errors
     assert report.objects["o"].action == Action.PLANNED_CREATE
     assert target.call_count("create") == 0
     assert target.call_count("update") == 0
 
 
-async def test_prevalidate_requires_target() -> None:
+async def test_plan_requires_target() -> None:
     report = await _run(
         _mode_recipe(),
         {"key": "K", "title": "T"},
-        mode=ExecutionMode.PREVALIDATE,
+        mode=ExecutionMode.PLAN,
     )
     assert not report.ok
     assert report.errors[0].code == "target_missing"

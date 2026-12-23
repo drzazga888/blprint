@@ -3,7 +3,7 @@
 > A document summarizing the design decisions made before further development of the library (e.g. to be placed as `docs/DESIGN.md` or `ADR.md`).
 
 ## 1. Goal and scope
-This Python library is used for controlled creation and updating of objects in external systems (e.g. Jira, REST/GraphQL APIs) based on composable recipes (`Recipe`). Object creation is one of the pillars — alongside input handling, asynchronous computed fields (`computed`), validation, and safe pre-validation before persistence.
+This Python library is used for controlled creation and updating of objects in external systems (e.g. Jira, REST/GraphQL APIs) based on composable recipes (`Recipe`). Object creation is one of the pillars — alongside input handling, asynchronous computed fields (`computed`), validation, and safe read-only planning before persistence.
 
 ## 2. Key design decisions
 
@@ -47,10 +47,10 @@ This Python library is used for controlled creation and updating of objects in e
 - **Rationale:** Domain isolation, easy fake/in-memory testing, ability to support multiple systems.
 - **Consequences:** Retry, backoff, handling `429/5xx`, authorization, and error mapping live in adapters (optionally with base helper classes alongside the core).
 
-### ADR-009: Pre-validation mode (stop-before-mutation)
+### ADR-009: Plan mode (read-only preview before mutation)
 - **Decision:** The engine supports a mode that stops execution just before the first `create`/`update` — after inputs, `computed`, validation, DAG construction, and discovery reads (`lookup`/`get_current`) have passed.
 - **Rationale:** Allows early detection of data, permission, or configuration errors without leaving partial objects in the target system.
-- **Consequences:** Clear separation of phases: `VALIDATE`, `PREVALIDATE`, `APPLY`.
+- **Consequences:** Clear separation of phases: `VALIDATE`, `PLAN`, `APPLY`.
 
 ## 3. Open questions / next steps
 - [ ] Selection of the final package name and `src/` structure.

@@ -49,7 +49,7 @@ class Context:
         self.computed: dict[str, Any] = {}
         self.objects: dict[str, Any] = {}
         self.report: Any = None
-        # In PREVALIDATE, an object planned for creation has no external id yet.
+        # In PLAN mode, an object planned for creation has no external id yet.
         self.allow_missing_object_ids = False
 
     def resolve_path(self, path: str) -> Any:

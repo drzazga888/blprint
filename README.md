@@ -21,7 +21,7 @@ Design rationale lives in [`architecture-decisions.md`](architecture-decisions.m
   The report is JSON-safe and can be passed back as `previous_report` to
   resume safely.
 - **Execution modes:** `VALIDATE` (inputs/computed/validations only),
-  `PREVALIDATE` (adds lookup/get_current and produces a plan without
+  `PLAN` (adds lookup/get_current and produces a plan without
   mutations), and `APPLY`.
 - **Ports and adapters:** core talks only to the `TargetPort` protocol. An
   `InMemoryTarget` fake is included for tests.
@@ -151,10 +151,10 @@ edges automatically. Only `objects.<key>.id` is supported for object results.
 | Mode | Inputs/computed/validations | Target reads | Writes |
 | --- | --- | --- | --- |
 | `ExecutionMode.VALIDATE` | yes | no | no |
-| `ExecutionMode.PREVALIDATE` | yes | lookup/get_current | no (plans only) |
+| `ExecutionMode.PLAN` | yes | lookup/get_current | no (plans only) |
 | `ExecutionMode.APPLY` | yes | yes | create/update |
 
-In `PREVALIDATE`, an object whose payload references the future id of a
+In `PLAN`, an object whose payload references the future id of a
 planned-create object is reported as `Action.BLOCKED` with `blocked_by`, rather
 than being planned with a fake `None` id.
 

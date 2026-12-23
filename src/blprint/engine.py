@@ -423,12 +423,12 @@ class _Run:
         if self.target is None:
             return self._fail(
                 "target_missing",
-                "ExecutionMode.PREVALIDATE/APPLY requires a target adapter",
+                "ExecutionMode.PLAN/APPLY requires a target adapter",
                 stage=Stage.OBJECTS,
             )
 
         self.report.stage = Stage.OBJECTS
-        self.ctx.allow_missing_object_ids = self.mode is ExecutionMode.PREVALIDATE
+        self.ctx.allow_missing_object_ids = self.mode is ExecutionMode.PLAN
         self.specs = {spec.key: spec for spec in self.recipe.objects}
 
         async def run_object(key: str) -> None:
@@ -561,7 +561,7 @@ class _Run:
                 )
             )
             return
-        if self.mode is ExecutionMode.PREVALIDATE:
+        if self.mode is ExecutionMode.PLAN:
             self._store_result(
                 ObjectResult(
                     key=spec.key,
@@ -630,7 +630,7 @@ class _Run:
     async def _create(
         self, spec: ObjectSpec, payload: dict[str, Any]
     ) -> None:
-        if self.mode is ExecutionMode.PREVALIDATE:
+        if self.mode is ExecutionMode.PLAN:
             _, desired_norm, _ = _compute_changes(spec, payload, {})
             changes = {
                 name: FieldChange(before=None, after=value)
@@ -700,7 +700,7 @@ class _Run:
         try:
             payload = self._resolve_payload(spec)
         except UnresolvedObjectError as exc:
-            if self.mode is ExecutionMode.PREVALIDATE:
+            if self.mode is ExecutionMode.PLAN:
                 self._store_result(
                     ObjectResult(
                         key=spec.key,

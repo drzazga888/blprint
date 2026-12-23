@@ -16,7 +16,7 @@ class ExecutionMode(str, Enum):
     """How far a run should go."""
 
     VALIDATE = "validate"
-    PREVALIDATE = "prevalidate"
+    PLAN = "plan"
     APPLY = "apply"
 
 
