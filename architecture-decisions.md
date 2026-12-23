@@ -1,60 +1,121 @@
-# Architecture Decisions — Async Stateless Object Reconciler
+# Architecture Decisions
 
-> A document summarizing the design decisions made before further development of the library (e.g. to be placed as `docs/DESIGN.md` or `ADR.md`).
+Design rationale for `blprint`, an async, stateless object reconciler for
+external systems. Implementation-level usage lives in [`README.md`](README.md).
 
-## 1. Goal and scope
-This Python library is used for controlled creation and updating of objects in external systems (e.g. Jira, REST/GraphQL APIs) based on composable recipes (`Recipe`). Object creation is one of the pillars — alongside input handling, asynchronous computed fields (`computed`), validation, and safe read-only planning before persistence.
+## Scope
 
-## 2. Key design decisions
+`blprint` creates and updates objects in external systems from composable
+`Recipe` definitions, alongside input handling, asynchronous `computed` fields,
+validations, and read-only planning before persistence.
 
-### ADR-001: No single `BaseModel` as the contract for the entire recipe
-- **Decision:** We do not require the entire recipe to be described by one class inheriting from `pydantic.BaseModel`.
-- **Rationale:** Dynamic, multi-step recipes with conditions, utils, and composition quickly exceed the boundaries of a rigid model.
-- **Consequences:** We separate the input contract (`inputs_schema` / validators / `TypedDict` / `dataclass`) from the computation graph and object definitions.
+## Decisions
+
+### ADR-001: Input schema instead of one model for the whole recipe
+- **Decision:** `Recipe.inputs_schema` is a dataclass, callable, or `None`; the
+  entire recipe is not described by a single `pydantic` model.
+- **Rationale:** Multi-step recipes with dynamic logic exceed the boundaries of
+  a rigid model.
+- **Consequences:** Input validation is separated from the computation graph
+  and object definitions.
 
 ### ADR-002: Hybrid `Recipe` composition (step DAG + lightweight DSL)
-- **Decision:** The basis of a recipe is a graph of steps/objects with explicit dependencies, optionally supported by a lightweight DSL (e.g. `Ref`, templates, lists of fields to compare).
-- **Rationale:** Combines the full power of Python in difficult cases with easier static analysis and automatic dependency detection in simple mappings.
-- **Consequences:** `Recipe` is divided into layers: Inputs, Computed & Validations, Objects/ObjectSpecs, and Policies/Hooks.
+- **Decision:** A recipe combines a dependency graph with explicit `deps`, a
+  lightweight reference DSL (`Ref`, `${...}` templates), and plain Python
+  callables.
+- **Rationale:** Full Python power for complex cases, with easy static analysis
+  and automatic dependency detection for simple mappings.
+- **Consequences:** `Recipe` is layered into inputs, computed values and
+  validations, objects (`ObjectSpec`), and hooks.
 
-### ADR-003: Abort on error + partial report and upsert on resume
-- **Decision:** On an error during mutation, the engine aborts execution but returns a report containing the IDs/keys of objects already created or updated. The next run performs `upsert` (update existing, insert missing).
-- **Rationale:** Avoids destructive rollback against external systems and allows safely completing the flow after a failure.
-- **Consequences:** An explicit `RunReport` (with partial results) and a matching / idempotency key (from the report or from the target system) are required.
+### ADR-003: Abort on mutation error, partial report, upsert on resume
+- **Decision:** On a mutation error during `APPLY`, the engine stops scheduling
+  new mutations, lets in-flight mutations drain, and returns a `RunReport`
+  containing completed objects and their external ids. A subsequent run resumes
+  via `previous_report` and upserts by known id or lookup key.
+- **Rationale:** Avoids destructive rollback against external systems and
+  allows safely completing the flow after a failure.
+- **Consequences:** Reports are serializable and reusable across runs; writes
+  rely on idempotent lookup/upsert behavior in the target adapter.
 
 ### ADR-004: Stateless core
-- **Decision:** The library does not manage its own state store (`StateStore`, files, DB).
-- **Rationale:** No hidden I/O, simpler testing, full control on the client application side.
-- **Consequences:** Initial state for a re-run comes from the supplied report/ID or from reading the target system (lookup by key).
+- **Decision:** The library does not maintain its own state store.
+- **Rationale:** No hidden I/O, simpler testing, and full control on the client
+  application side.
+- **Consequences:** Resume state comes from the supplied `previous_report` or
+  from reading the target system (`lookup`/`get_current`).
 
-### ADR-005: State comparison (diff / hash) before `UPDATE`
-- **Decision:** For existing objects, the engine compares the normalized desired state with the current state in the system and calls `update` only when changes are detected.
-- **Rationale:** Reduces unnecessary writes and protects against overwriting fields computed automatically or modified manually.
-- **Consequences:** The adapter/specification must support reading the current state (`get_current`), normalization, and explicit `compare_fields` / field ignoring.
+### ADR-005: Compare before `UPDATE`
+- **Decision:** For existing objects, the engine compares normalized desired
+  state against current target state and calls `update` only when changes are
+  detected.
+- **Rationale:** Reduces unnecessary writes and protects fields computed
+  automatically or modified manually.
+- **Consequences:** `ObjectSpec` supports `normalize`, `compare_fields`, and
+  `update_payload="full" | "changes"`; adapters must support reading current
+  state.
 
-### ADR-006: Dependency detection and execution as a DAG
-- **Decision:** The engine builds a directed acyclic graph (DAG) based on explicit dependencies (`deps`) and references (`Ref`), detects cycles, and runs independent branches in parallel.
-- **Rationale:** Ensures the correct order (e.g. Epic before Tasks) and maximizes throughput under I/O.
-- **Consequences:** The `computed` context should not depend on mutation `ids` (to avoid cycles).
+### ADR-006: Dependency detection and DAG execution
+- **Decision:** The engine builds a DAG from explicit `deps` and references
+  discovered in fields, validates unknown dependencies and cycles before
+  execution, and runs independent branches concurrently.
+- **Rationale:** Guarantees ordering (e.g. epic before tasks) and maximizes
+  throughput under I/O.
+- **Consequences:** Computed values cannot depend on object ids, preventing
+  cycles between computation and mutation. Invalid `Ref` forms are rejected at
+  graph build time.
 
-### ADR-007: Asynchronous engine (`asyncio`)
-- **Decision:** The execution core is asynchronous.
-- **Rationale:** `computed` nodes can combine simple calculations with database and external API queries, and target calls require controlled concurrency.
-- **Consequences:** Rate-limit constraints and semaphores reside in the adapter layer.
+### ADR-007: Async engine (`asyncio`)
+- **Decision:** The core execution model is asynchronous.
+- **Rationale:** `computed` nodes and target calls may perform external I/O and
+  need controlled concurrency.
+- **Consequences:** Retry, backoff, rate limiting, and concurrency limits belong
+  in adapters.
 
-### ADR-008: Ports and adapters architecture (`Protocol`)
-- **Decision:** The core communicates with the outside world exclusively through injected ports (`Protocol`), with no hard dependencies on specific SDKs or HTTP clients.
-- **Rationale:** Domain isolation, easy fake/in-memory testing, ability to support multiple systems.
-- **Consequences:** Retry, backoff, handling `429/5xx`, authorization, and error mapping live in adapters (optionally with base helper classes alongside the core).
+### ADR-008: Ports and adapters (`Protocol`)
+- **Decision:** The core communicates with targets only through the
+  `TargetPort` protocol (`lookup`, `get_current`, `create`, `update`).
+- **Rationale:** Domain isolation, easy fakes, and support for multiple target
+  systems without hard SDK dependencies.
+- **Consequences:** Vendor error mapping, authorization, and `429/5xx` handling
+  live in adapters. `InMemoryTarget` is provided for tests.
 
-### ADR-009: Plan mode (read-only preview before mutation)
-- **Decision:** The engine supports a mode that stops execution just before the first `create`/`update` — after inputs, `computed`, validation, DAG construction, and discovery reads (`lookup`/`get_current`) have passed.
-- **Rationale:** Allows early detection of data, permission, or configuration errors without leaving partial objects in the target system.
-- **Consequences:** Clear separation of phases: `VALIDATE`, `PLAN`, `APPLY`. `APPLY` itself first runs a non-mutating preflight across the entire object DAG and starts writes only when preflight is clean; objects depending on planned new ids defer full discovery/diff to the apply phase.
+### ADR-009: Clear execution modes
+- **Decision:** Runs are separated into three modes:
+  - `VALIDATE`: inputs, `computed`, validations, and graph checks only; no
+    target required and no object processing.
+  - `PLAN`: adds payload resolution, `lookup`/`get_current`, and diffing;
+    produces `PLANNED_CREATE`/`PLANNED_UPDATE`/`BLOCKED` results without writes.
+  - `APPLY`: reconciles objects against the target using the two-phase preflight
+    described in ADR-010.
+- **Rationale:** Keeps cheap target-independent checks separate from
+  target-aware previews and real mutations.
+- **Consequences:** In `PLAN`, objects referencing a planned-create id are
+  reported as `BLOCKED` with `blocked_by`. Independent object errors are
+  collected across the DAG.
 
-## 3. Open questions / next steps
-- [ ] Selection of the final package name and `src/` structure.
-- [ ] Specification of the `Ref` format and simple templates (automatic extraction of DAG edges).
-- [ ] `RunReport` format (serialization, error codes, diff metadata).
-- [ ] `TargetPort` contract + fake adapter for unit tests.
-- [ ] Normalization policy for `GET` responses vs. `PUT`/`POST` payloads (e.g. for Jira).
+### ADR-010: Two-phase preflight in `APPLY`
+- **Decision:** `APPLY` first runs a non-mutating preflight over the whole
+  object DAG — payload resolution, discovery reads, diff/normalize, and
+  `before_mutation` hooks — collecting independent object errors. Writes begin
+  only if preflight is clean. Preflight results are reused in the apply phase.
+- **Rationale:** Prevents object-level validation, policy, or read errors from
+  being discovered only after other objects have already been written.
+- **Consequences:**
+  - Objects that reference the future id of a planned-create object use a
+    temporary placeholder during preflight so field references and
+    `lookup_fields` are still validated; their discovery, diff, and
+    `before_mutation` hook run in the apply phase once the real id exists.
+  - `before_mutation` runs before any write for objects with fully resolvable
+    payloads and should be treated as pure validation/payload transformation.
+  - Phase-2 mutation failures can still leave already-created objects; the
+    partial report + resume model (ADR-003) covers that case.
+
+## Boundaries
+
+- Objects depending on a newly created id cannot have lookup/diff/hook fully
+  checked until the parent exists; adapter-level dry-run support would be
+  required to close that gap.
+- Normalization is recipe-defined because GET vs. PUT/POST representations vary
+  by target system.
+- Retry and rate-limit policies are intentionally adapter concerns, not core.
