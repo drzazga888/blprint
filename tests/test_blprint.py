@@ -287,7 +287,7 @@ async def test_unknown_dependency_reported() -> None:
     assert report.errors[0].code == "dependency_error"
 
 
-async def test_invalid_object_reference_form_reported() -> None:
+async def test_unknown_object_reference_reported() -> None:
     recipe = Recipe(
         name="bad-ref",
         objects=(
@@ -301,7 +301,7 @@ async def test_invalid_object_reference_form_reported() -> None:
     report = await _run(recipe, {}, InMemoryTarget())
     assert not report.ok
     assert report.errors[0].code == "dependency_error"
-    assert "objects.<key>.id" in report.errors[0].message
+    assert "unknown object 'other'" in report.errors[0].message
 
 
 async def test_computed_cannot_depend_on_object() -> None:

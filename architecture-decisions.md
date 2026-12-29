@@ -69,8 +69,9 @@ validations, and read-only planning before persistence.
 - **Decision:** The core execution model is asynchronous.
 - **Rationale:** `computed` nodes and target calls may perform external I/O and
   need controlled concurrency.
-- **Consequences:** Retry, backoff, rate limiting, and concurrency limits belong
-  in adapters.
+- **Consequences:** The engine limits concurrency, because only it knows what is
+  waiting. Retries, backoff, and rate limits stay outside of it, as optional
+  target wrappers (ADR-020).
 
 ### ADR-008: Ports and adapters (`Protocol`)
 - **Decision:** The core communicates with targets only through the
@@ -86,12 +87,15 @@ validations, and read-only planning before persistence.
     target required and no object processing.
   - `PLAN`: adds payload resolution, `lookup`/`get_current`, and diffing;
     produces `PLANNED_CREATE`/`PLANNED_UPDATE`/`BLOCKED` results without writes.
+    It runs the same code as the `APPLY` preflight, except for hooks.
   - `APPLY`: reconciles objects against the target using the two-phase preflight
     described in ADR-010.
 - **Rationale:** Keeps cheap target-independent checks separate from
   target-aware previews and real mutations.
-- **Consequences:** In `PLAN`, objects referencing a planned-create id are
-  reported as `BLOCKED` with `blocked_by`. Independent object errors are
+- **Consequences:** In `PLAN`, objects referencing a value that is only known
+  after apply are reported as `BLOCKED` with `blocked_by` and `unresolved`. A plan
+  is a `RunReport`; there is no second plan type with the same content.
+  Independent object errors are
   collected across the DAG.
 
 ### ADR-010: Two-phase preflight in `APPLY`
@@ -102,20 +106,124 @@ validations, and read-only planning before persistence.
 - **Rationale:** Prevents object-level validation, policy, or read errors from
   being discovered only after other objects have already been written.
 - **Consequences:**
-  - Objects that reference the future id of a planned-create object use a
-    temporary placeholder during preflight so field references and
-    `lookup_fields` are still validated; their discovery, diff, and
-    `before_mutation` hook run in the apply phase once the real id exists.
+  - Objects that reference a value that does not exist yet are decided in the
+    apply phase; everything else about them is still validated (ADR-011).
   - `before_mutation` runs before any write for objects with fully resolvable
     payloads and should be treated as pure validation/payload transformation.
   - Phase-2 mutation failures can still leave already-created objects; the
     partial report + resume model (ADR-003) covers that case.
 
+### ADR-011: Unknown values are placeholders that cannot be used
+- **Decision:** A reference to a value that only exists after apply resolves to
+  an `Unknown` object. It can be stored in payloads and typed objects, but
+  formatting, comparing, or reading it raises. The engine catches this and
+  defers the object, condition, computed value, or validation.
+- **Rationale:** User functions need no special cases for planning, and a
+  placeholder can never leak into a target as data. Attributes that the recipe
+  itself configures are known during planning, which keeps plans precise.
+- **Consequences:** User functions may be called more than once and must not have
+  side effects. If a function fails after it received an unknown value, the
+  failure is attributed to that value, and a genuine error only surfaces in the
+  apply phase.
+
+### ADR-012: Decisions are re-evaluated when their basis changes
+- **Decision:** Each preflight decision remembers the outcomes of its
+  dependencies and the version of the external object it was diffed against. In
+  the apply phase, it is reused only if these are still the same. Otherwise the
+  payload is resolved again, and if it differs, the object is looked up and
+  diffed again. Creates, and updates changed by a `before_mutation` hook, are
+  always decided again in that case.
+- **Rationale:** A server may change a value that preflight assumed, create the
+  object as a side effect of a dependency, or let several specs update one
+  object.
+
+### ADR-013: One owner per external object and field
+- **Decision:** Two `ObjectSpec`s that describe the same external object are an
+  error. Additional updates are `PatchSpec`s, and a patch must not set a field
+  that another spec manages.
+- **Rationale:** Specs that disagree on a field overwrite each other on every
+  run, so the recipe never converges. Failing in preflight is better than
+  updating forever.
+- **Consequences:** `create_only_fields` (initial value) and `merge_fields`
+  (shared content) express the legitimate cases.
+
+### ADR-014: Nested recipes are one node
+- **Decision:** A nested recipe is a single node of its parent's graph, sees only
+  its inputs, and exposes only its outputs. Preflight covers the whole tree
+  before anything is written.
+- **Rationale:** Recipes keep the same meaning standalone and nested, with their
+  own hooks and validations.
+- **Consequences:** An object that needs one output waits for the whole child.
+  If a child input depends on another output of the same child, that is a cycle.
+
+### ADR-015: Collection dependencies are discovered at run time
+- **Decision:** The factory of an `ObjectGroup` is called when its collection is
+  known. References in the produced specs are then added to the running graph.
+- **Rationale:** Users do not have to repeat them in `deps`.
+- **Consequences:** `build_graph` does not list them, and a cycle through an item
+  is found in preflight rather than statically.
+
+### ADR-016: Correlation ids require a request id
+- **Decision:** `resource.uuid` fails without a `request_id`.
+- **Rationale:** An id derived from the address alone would be the same for
+  every input, and runs would overwrite each other's objects.
+
+### ADR-017: Checkpoints complement target lookups
+- **Decision:** The core stays stateless. An optional `CheckpointStore` receives
+  the redacted report after each mutation. A failure to save stops the run.
+  Before creating an object that no lookup could find again, the attempt itself
+  is saved.
+- **Rationale:** A process can die between the mutation and the checkpoint, so
+  lookups remain the main protection against duplicates. Where there is none, it
+  is safer to stop than to guess.
+- **Consequences:** Reports carry ids that a run did not get to
+  (`RunReport.carried`), so a failed resume does not lose them.
+
+### ADR-018: Sensitive values are masked by path and by content
+- **Decision:** Values at `sensitive_fields` and `sensitive_inputs` are masked in
+  everything serialized or rendered, and so is every other occurrence of them.
+- **Rationale:** Secrets travel through references and vendor error messages,
+  where no path identifies them.
+- **Consequences:** Values shorter than four characters are masked by path only.
+  Python objects keep the real values, because callers need them.
+
+### ADR-019: Class-based authoring compiles to `Recipe`
+- **Decision:** `blprint.authoring` is a separate, optional module. Dependencies
+  come from method signatures.
+- **Rationale:** One execution path; no speculative execution or source parsing.
+
+### ADR-020: Resilience is provided as target wrappers
+- **Decision:** `RetryTarget`, `RateLimitTarget`, and `ThreadedTarget` wrap any
+  `TargetPort`. A create that may have been applied is never retried.
+- **Rationale:** Policies differ per target and compose without engine options.
+
+## Considered and declined
+
+- **`ignore_changes`:** the same behavior as `create_only_fields`; two names for
+  one thing invite the question what the difference is.
+- **`update_only_fields`:** a field that is not sent on create differs right
+  after it, so the second run would always write. A `PatchSpec` does this in the
+  same run.
+- **Field-specific normalization:** covered by `normalize` and `comparators`.
+- **Separate append and merge policies:** `merge_fields` covers both.
+- **Routing by Python model type:** `ObjectSpec.target` is explicit and enough.
+- **Per-operation limits:** a few lines in a `TargetWrapper`, if a target needs it.
+- **Circuit breaker:** a run stops at its first failed mutation anyway.
+- **Computed values that depend on objects:** callable `fields` cover the use
+  cases and keep validations independent of mutations (ADR-006).
+- **Built-in deletion or replacement:** not part of a declarative upsert.
+  `RunReport.carried` shows which known objects are no longer in the recipe.
+- **Checkpoint store implementations:** storage is up to the application.
+- **Splitting the package into subpackages:** the public API is flat, and nested
+  packages would only add import paths.
+
 ## Boundaries
 
-- Objects depending on a newly created id cannot have lookup/diff/hook fully
-  checked until the parent exists; adapter-level dry-run support would be
-  required to close that gap.
+- Objects depending on a value that does not exist yet cannot have
+  lookup/diff/hook fully checked until the parent exists; adapter-level dry-run
+  support would be required to close that gap.
+- Object ownership (ADR-013) is checked within one run, not between concurrent
+  runs or recipes.
 - Normalization is recipe-defined because GET vs. PUT/POST representations vary
   by target system.
-- Retry and rate-limit policies are intentionally adapter concerns, not core.
+- Retry and rate-limit policies are intentionally wrapper concerns, not core.

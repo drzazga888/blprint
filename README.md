@@ -8,24 +8,21 @@ Design rationale lives in [`architecture-decisions.md`](architecture-decisions.m
 
 ## Features
 
-- **Recipes as layers:** validated inputs, async computed values,
-  validations, object specifications, and lifecycle hooks.
-- **Dependency DAG:** explicit `deps` plus automatic discovery from `Ref` and
-  `${...}` templates. Cycles and unknown dependencies are reported before any
-  I/O. Independent computed values and objects run concurrently with `asyncio`.
-- **Stateless upsert:** objects are matched by `lookup_fields` or by ids from a
-  previous report; existing objects are read and compared before updating, so
-  unchanged objects are not written.
-- **Safe partial runs:** mutations stop on the first error after in-flight
-  mutations finish, and `RunReport` keeps the ids of created/updated objects.
-  The report is JSON-safe and can be passed back as `previous_report` to
-  resume safely.
-- **Execution modes:** `VALIDATE` (inputs/computed/validations only),
-  `PLAN` (adds lookup/get_current and produces a plan without mutations), and
-  `APPLY` (two-phase: non-mutating preflight for the whole object DAG, then
-  writes only when preflight is clean).
-- **Ports and adapters:** core talks only to the `TargetPort` protocol. An
-  `InMemoryTarget` fake is included for tests.
+- **Recipes as layers:** validated inputs, async computed values, validations,
+  objects, outputs, and hooks. Recipes nest.
+- **Dependency graph:** explicit `deps` plus automatic discovery from `Ref` and
+  `${...}` templates, to any attribute a target returned. Cycles and unknown
+  dependencies are reported before any I/O; independent nodes run concurrently.
+- **Dynamic structure:** collections (`ObjectGroup`), conditions (`when`), nested
+  recipes (`RecipeSpec`), and later updates of the same object (`PatchSpec`).
+- **Stateless upsert:** objects are found by lookup, correlation id, or the ids
+  in a previous report, and only written if something differs.
+- **Safe partial runs:** nothing is written until every check that can be made
+  up front has passed. After a failure, in-flight mutations finish, and the
+  `RunReport` can be used to resume. Checkpoints are optional.
+- **Plans:** `engine.plan(...)` shows field-level changes and says exactly which
+  values are only known after apply.
+- **Ports and adapters:** the core only talks to the `TargetPort` protocol.
 - **No runtime dependencies** (Python 3.10+ standard library only).
 
 ## Quick start
@@ -105,121 +102,366 @@ asyncio.run(run_example())
 
 ## Core concepts
 
+A larger example with two targets, a nested recipe, a collection, and a patch is
+in [`examples/workspace.py`](examples/workspace.py).
+
 ### Inputs
 
-`Recipe.inputs_schema` may be:
-
-- a dataclass type (constructed with the input mapping), or
-- a callable receiving the raw mapping and returning normalized inputs
-  (or `None` to keep the mapping).
-
-Invalid or non-mapping inputs stop the run with an `input_invalid` error.
+`Recipe.inputs_schema` may be a dataclass type, or a callable that receives the
+raw mapping and returns normalized inputs (`None` keeps the mapping). Invalid
+inputs stop the run with an `input_invalid` error. Values of
+`sensitive_inputs=("password",)` are masked wherever they show up in reports.
 
 ### Computed values
 
-`Computed(name, fn, deps=())` computes asynchronous values. `fn(ctx)` can be
-sync or async and reads previously computed values via `ctx["name"]`,
-`ctx.name`, or `ctx.resolve_path(...)`. Dependencies are explicit (`deps`) and
-executed as a parallel DAG. Computed nodes cannot depend on objects.
+`Computed(name, fn, deps=())` computes a value with a sync or async `fn(ctx)`.
+Computed values form their own DAG through `deps` and cannot depend on objects;
+use callable `fields` for that.
 
-### References and templates
+### References
 
-`Ref("path")` and strings containing `${path}` are resolved recursively in
-object fields:
+| Path | Value |
+| --- | --- |
+| `inputs.<field>` | validated input |
+| `<computed>.<path>` | computed value |
+| `objects.<key>.id` | external id |
+| `objects.<key>.<path>` | any attribute the target returned, e.g. `owner.email` or `tags[0]` |
+| `objects.<group>[<item>].<path>` | attribute of a collection item |
+| `objects.<group>[*].<path>` | list with the attribute of every item |
+| `objects.<recipe>.outputs.<name>` | output of a nested recipe |
+| `resource.uuid`, `.path`, `.key` | identity of the current object |
 
-- `inputs.field` — validated input,
-- `objects.<key>.id` — external id of another object (adds an object DAG edge),
-- `<computed>` or `<computed>.<nested>` — computed value.
+Use them as `Ref("path")` or inside strings as `${path}`. A string that is only
+`${path}` keeps the type of the value. Strings that come from inputs, computed
+values, targets, or functions are data and never evaluated as templates. A
+`factory` that puts foreign strings into `fields` should therefore use
+`fields=lambda ctx: {...}`.
 
-A string that consists solely of `${path}` keeps the referenced value's type;
-mixed strings interpolate with `str()`. Any `Ref`/template creates dependency
-edges automatically. Only `objects.<key>.id` is supported for object results.
+`Ref(path, default=...)` covers attributes that do not exist and objects that
+were skipped. An explicit `None` is a value, so it does not trigger the default,
+and neither does a value that is merely not known yet. Use `UNSET` as a field
+value or default to leave a field out of the payload.
 
-### Objects and diffing
+### Objects
 
-`ObjectSpec(key, object_type, fields, ...)` defines objects to reconcile:
+`ObjectSpec(key, object_type, fields, ...)`. `fields` is a mapping, a typed
+object, or a sync/async function:
 
-- `lookup_fields` selects fields from the resolved payload used for discovery
-  via `TargetPort.lookup`.
-- `compare_fields` and `normalize` control how desired and current states are
-  compared. By default all desired fields are compared.
-- `update_payload="full"` (default) sends the whole desired payload;
-  `"changes"` sends only changed fields.
-- Existing objects with no changes produce `Action.UNCHANGED` and no write.
+```python
+ObjectSpec(
+    key="ticket",
+    object_type="ticket",
+    deps=("project", "owner"),
+    fields=lambda ctx: {
+        "summary": f"Configure {ctx.resource('project').number}",
+        "assignee": ctx["owner"].id,
+    },
+)
+```
+
+`ctx.resource(key)` requires the object in `deps`. Using a value that does not
+exist yet raises internally, and the engine calls the function again once it
+does. Functions must therefore be free of side effects.
+
+**Discovery.** `lookup_fields` matches payload fields. `lookup=` takes one or
+several `Lookup` strategies, tried in order: `Lookup(fields=...)`,
+`Lookup(id=Ref(...))`, `Lookup(fn=...)`. Several matches are an error unless
+`on_multiple="first"`. An object without any lookup is created on every run
+that does not know its id from a previous report.
+
+**Lifecycle.**
+
+| `lifecycle` | Missing | Existing |
+| --- | --- | --- |
+| `UPSERT` (default) | create | update if changed |
+| `CREATE_ONLY` | create | fail, unless created by a previous run |
+| `UPDATE_ONLY` | fail | update if changed |
+| `ENSURE_EXISTS` | create | leave unchanged |
+| `READ_ONLY` | fail | read |
+
+`missing_ok=True` skips a missing object instead of failing. Nothing is ever
+deleted: an object that leaves the recipe stays in the target and is listed in
+`report.carried` when resuming.
+
+**Comparison.** Only fields in the payload are managed.
+
+| Option | Effect |
+| --- | --- |
+| `create_only_fields` | sent on create, then neither compared nor sent |
+| `immutable_fields` | a later difference is an error |
+| `merge_fields` | mappings are deep-merged, lists unioned; foreign content stays |
+| `unordered_fields` | list order is ignored |
+| `comparators` | `{field: fn(current, desired) -> bool}` |
+| `compare_fields`, `normalize` | restrict or normalize what is compared |
+| `update_payload` | `"full"` (default) or `"changes"` |
+
+**After a mutation.** `refresh_after_create` / `refresh_after_update` read the
+object again if the target answers with an incomplete record;
+`refresh_timeout` keeps polling until it is readable.
+
+### Conditions
+
+`when=` is a bool, `Ref`, or `fn(ctx)`. A falsy value, or `fields` returning
+`None`, gives `Action.SKIPPED`. A reference to a skipped object uses its
+`default`, or follows `on_skipped_dependency="fail"` (default) or `"skip"`.
+
+### Collections
+
+```python
+ObjectGroup(
+    key="memberships",
+    for_each=Ref("users"),
+    item_key=lambda user: user.email,
+    factory=lambda user: ObjectSpec(
+        object_type="membership",
+        fields={"project_id": Ref("objects.project.id"), "user_id": user.id},
+        lookup_fields=("project_id", "user_id"),
+    ),
+    max_concurrency=5,
+)
+```
+
+Every item is reported as `memberships[<item key>]`. Duplicate keys are an
+error. The factory may also return a `PatchSpec` or `RecipeSpec`.
+
+### Nested recipes
+
+`RecipeSpec(key, recipe, inputs)` embeds a recipe, with its own inputs,
+computed values, validations, hooks, and outputs. Its objects are reported as
+`<key>.<object>`. The parent can only reference declared outputs. A nested
+recipe is one node of the parent's graph: what depends on it waits for all of it.
+
+### Patches
+
+```python
+PatchSpec(
+    key="finalize",
+    target="project",
+    fields={"ticket_url": Ref("objects.ticket.url")},
+)
+```
+
+A patch updates an object that another spec created or found. It never creates
+one and is compared with the latest state. Objects with the patch in their
+`deps` see the patched attributes. Two specs may not manage the same
+field, because they would overwrite each other on every run. If the object spec
+only sets an initial value, list the field in its `create_only_fields`; if both
+contribute to a mapping or list, list it in `merge_fields` of both.
+
+### Outputs
+
+`Recipe.outputs` maps names to references, templates, or `fn(ctx)`. They are
+available as `report.outputs` and see the final state of all objects, patches
+included. `outputs_schema` works like `inputs_schema`.
+
+### Identity
+
+Every object has an address (`access.memberships[ann]`), and with
+`engine.run(..., request_id=...)` also a deterministic correlation id: a UUIDv5
+of request id, recipe name, and address. Store it in the target to make creation
+idempotent when there is no natural key:
+
+```python
+fields={"correlation_id": Ref("resource.uuid"), ...},
+lookup_fields=("correlation_id",),
+```
+
+`aliases=("old_key",)` keeps finding an object after its key changed.
+`Engine(identity=fn)` replaces the strategy.
+
+### Class-based recipes
+
+`blprint.authoring` is an optional layer that compiles to a `Recipe`.
+Dependencies follow from parameter names.
+
+```python
+from blprint.authoring import (
+    RecipeClass, computed, input_param, output, patch, resource, validation,
+)
+
+class Workspace(RecipeClass):
+    name: str = input_param()
+    owner_email: str = input_param()
+    create_ticket: bool = input_param(default=True)
+
+    @computed
+    async def owner(self) -> User:
+        return await self.context.directory.get_user(self.owner_email)
+
+    @validation
+    def owner_is_active(self, owner: User) -> None:
+        if not owner.active:
+            raise ValueError("Owner must be active")
+
+    @resource(lookup_fields=("name",))
+    def project(self, owner: User) -> Project:
+        return Project(name=self.name, owner_id=owner.id)
+
+    @resource(lookup_fields=("project_id",))
+    def ticket(self, project: Project) -> Ticket | None:
+        if not self.create_ticket:
+            return None
+        return Ticket(summary=f"Configure {project.number}", project_id=project.id)
+
+    @output
+    def project_number(self, project: Project) -> str:
+        return project.number
+
+report = await engine.run(Workspace, {"name": "demo", "owner_email": "o@x"})
+```
+
+`@resource(for_each=Ref("inputs.members"))` defines a collection,
+`@nested(OtherRecipe)` embeds a recipe, and `@patch("project")` patches a
+resource. Subclasses can add and override steps, or remove one with
+`step = None`.
+
+### Typed objects
+
+Dataclasses and pydantic v2 models work as `fields` without setup. Declare
+attributes that the target generates with `server_field()`:
+
+```python
+@dataclass
+class Project:
+    name: str
+    owner_id: int
+    number: str = server_field()
+```
+
+`ctx.resource("project")` and `report.objects["project"].value` are then
+`Project` instances. Pydantic fields that were never set are left out of the
+payload, and field aliases are used as attribute names. Register other types with `Engine(codecs=CodecRegistry({Type: codec}))`.
+
+## Running
 
 ### Execution modes
 
-| Mode | Inputs/computed/validations | Target reads | Writes |
+| Mode | Inputs, computed, validations | Target reads | Writes |
 | --- | --- | --- | --- |
-| `ExecutionMode.VALIDATE` | yes | no | no |
-| `ExecutionMode.PLAN` | yes | lookup/get_current | no (plans only) |
-| `ExecutionMode.APPLY` | yes | yes | create/update |
+| `VALIDATE` | yes | no | no |
+| `PLAN` | yes | yes | no |
+| `APPLY` | yes | yes | yes |
 
-In `PLAN`, an object whose payload references the future id of a
-planned-create object is reported as `Action.BLOCKED` with `blocked_by`, rather
-than being planned with a fake `None` id. Independent object errors are
-collected across the whole object DAG.
+`APPLY` starts with a preflight that makes every check a plan makes and runs the
+`before_mutation` hooks. Writes begin only if it is clean. Decisions are
+reused, unless a dependency turned out different from what preflight assumed.
 
-In `APPLY`, non-mutating work runs as a preflight phase before the first write:
-payload resolution, discovery reads (`lookup`/`get_current`), diff/normalize,
-and `before_mutation` hooks run across the whole object DAG, and independent
-object errors are collected. Writes begin only if preflight is clean, and
-preflight reads/decisions are reused without repeating them. Objects whose
-payload references the planned id of a newly created parent are resolved with a
-temporary placeholder during preflight (so their field references and
-`lookup_fields` are still checked); their discovery, diff, and hook run in the
-apply phase once the real parent id exists.
+An object is `Action.BLOCKED` in a plan if it needs a value that is only known
+after apply; `unresolved` lists the references and `blocked_by` the objects.
+`report.render()` prints a plan or report.
+`engine.build_graph(recipe)` returns a `Graph` with `dependencies()`,
+`dependents()`, `topological_order()`, `to_mermaid()`, and `to_dot()`.
+
+### Engine options
+
+```python
+engine = Engine(
+    targets={"projects": project_target, "tickets": ticket_target},
+    context=ApplicationContext(...),        # ctx.services
+    max_concurrency=20,                     # target calls at a time
+    target_limits={"projects": 4},
+    checkpoint_store=store,
+    on_event=lambda event: log.info("%s", event),
+)
+```
+
+`ObjectSpec.target` selects an adapter by name; `Engine(target)` sets the
+default one. Limits are shared by concurrent runs of the engine. Objects with
+the same `concurrency_key` are applied one at a time.
 
 ### Reports and resume
 
-`Engine.run(...)` always returns a `RunReport` (`ok`, `errors`, `warnings`,
-`objects`, `object_ids`, `stage`, `status`). On failure, completed objects
-remain in the report. Serialize with `report.to_dict()` (JSON-safe values;
-payload/current snapshots are omitted unless `include_payload=True` /
-`include_current=True`) and resume with:
+`Engine.run(...)` returns a `RunReport` instead of raising. Results are in
+`objects` by address; `report.to_dict()` is JSON-safe. To resume:
 
 ```python
-report = await engine.run(recipe, inputs, previous_report=previous_report)
+report = await engine.run(recipe, inputs, previous_report=report)
 ```
 
-Objects with a known id from the report are fetched with `get_current` and
-updated only if their diff is non-empty; missing objects are discovered by
-lookup or created.
+A report is refused if it belongs to another recipe or request, or if an id
+belongs to another object type. A plain `{address: id}` mapping is not checked.
 
-### Hooks
+With a `CheckpointStore` (`async load(request_id)`, `async save(request_id,
+report)`), the report is saved after every mutation and picked up by the next run
+with the same `request_id`. `resume=False` starts fresh.
+
+If the response to a create is lost (`TargetTimeoutError`,
+`TargetUnknownOutcomeError`), the engine looks the object up. If it cannot be
+found, the result is `Action.UNCERTAIN`. A later run looks again, and refuses to
+create a possible duplicate if the object has no lookup.
+
+### Sensitive data
+
+`sensitive_fields=("password", "credentials.secret")` masks these paths in
+serialized reports, `render()`, and checkpoints. Their values are also masked
+wherever else they appear, such as in error messages, other objects, and
+outputs, if they have at least four characters. Python attributes such as
+`report.outputs` and `result.payload` keep the real values.
+
+### Hooks and events
 
 `Hooks` supports `before_run(ctx)`, `after_run(ctx, report)`,
 `before_mutation(ctx, spec, payload)`, `after_mutation(ctx, spec, result)`, and
-`on_error(ctx, error)`. Hooks may be sync or async. `before_mutation` may
-return a replacement payload mapping.
+`on_error(ctx, error)`, sync or async. `before_mutation` may return a
+replacement payload. It runs during preflight, and again if the decision has to
+be re-evaluated, so treat it as validation and transformation only. Failures of
+`before_run` and `before_mutation` abort the run; those of `after_mutation` and
+`after_run` become `report.warnings`.
 
-`before_run` and `before_mutation` failures abort the run. In `APPLY`,
-`before_mutation` runs during the preflight phase before any write, so it
-should be treated as pure validation/payload transformation (it is deferred to
-the apply phase for objects that reference a newly created parent id).
-`after_mutation` and `after_run` failures are reported in `report.warnings`
-without failing the run or aborting subsequent objects.
+`Engine(on_event=...)` receives a `RunEvent` for each step of a run, across all
+nested recipes. Events carry no payloads.
 
-### Target adapter
+## Targets
 
-Implement `blprint.ports.TargetPort`:
+Implement `blprint.TargetPort`:
 
 ```python
 class TargetPort(Protocol):
-    async def lookup(self, object_type, match) -> TargetRecord | None: ...
+    async def lookup(self, object_type, match) -> TargetRecord | Sequence[TargetRecord] | None: ...
     async def get_current(self, object_type, external_id) -> TargetRecord | None: ...
     async def create(self, object_type, payload) -> TargetRecord: ...
     async def update(self, object_type, external_id, payload) -> TargetRecord: ...
 ```
 
-Retry, rate limiting, and vendor error mapping belong in adapter wrappers.
-`InMemoryTarget` in `blprint.testing` is a ready-made fake for unit tests.
+Translate vendor errors into `TargetError` subclasses. What matters most is
+whether a failed create may have been applied:
+
+| Not applied | May have been applied |
+| --- | --- |
+| `TargetTransientError`, `TargetRateLimitError`, `TargetValidationError`, `TargetConflictError`, `TargetAlreadyExistsError`, `TargetNotFoundError` | `TargetTimeoutError`, `TargetUnknownOutcomeError` |
+
+Optional wrappers:
+
+- `RetryTarget(target, max_attempts=3, timeout=30)` retries with exponential
+  backoff and honors `retry_after`. It never repeats a create that may have
+  been applied.
+- `RateLimitTarget(target, rate=10, per=1)` spaces out operations.
+- `ThreadedTarget(sync_target)` runs a blocking adapter in threads;
+  `ThreadedTarget(factory=...)` creates one adapter per thread.
+- `poll_until(read, until, timeout=...)` helps with eventual consistency.
+
+## Testing recipes
+
+```python
+from blprint import InMemoryTarget, TargetTimeoutError, assert_idempotent
+
+target = InMemoryTarget(
+    generate={"project": lambda id, data: {"number": f"P-{id}"}},
+)
+target.fail_next("create", "ticket", TargetTimeoutError(), after_commit=True)
+
+report = await Engine(target).run(recipe, inputs)
+assert target.count("ticket") == 1
+
+await assert_idempotent(Engine(target), recipe, inputs)
+```
+
+`InMemoryTarget` also offers `seed`, `modify`, `calls`, `latency`, and
+`visible_after` for eventual consistency. `InMemoryCheckpointStore` does the
+same for checkpoints.
 
 ## Development
 
 ```bash
 uv run --group dev pytest
 ```
-
-Tests use `pytest` with `pytest-asyncio` (async mode is enabled in
-`pyproject.toml`).

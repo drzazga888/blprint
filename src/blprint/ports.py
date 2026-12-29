@@ -2,19 +2,29 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Protocol, runtime_checkable
+from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
 from .model import TargetRecord
 
 
 @runtime_checkable
 class TargetPort(Protocol):
-    """Port to an external target system (REST API, Jira, database, ...)."""
+    """Port to an external target system (REST API, Jira, database, ...).
+
+    Raise :class:`blprint.TargetError` subclasses to tell the engine what a
+    failure means. The important distinction for ``create`` is between "was not
+    applied" (``TargetTransientError``, ``TargetRateLimitError``, ...) and "may
+    have been applied" (``TargetTimeoutError``, ``TargetUnknownOutcomeError``).
+    """
 
     async def lookup(
         self, object_type: str, match: Mapping[str, Any]
-    ) -> TargetRecord | None:
-        """Find an existing object by matching fields, or return ``None``."""
+    ) -> TargetRecord | Sequence[TargetRecord] | None:
+        """Find an existing object by matching fields, or return ``None``.
+
+        Return a sequence if the system can find several matches, so that the
+        engine can detect ambiguous lookups.
+        """
         ...
 
     async def get_current(

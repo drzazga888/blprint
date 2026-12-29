@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # pragma: no cover
     from .report import RunReport
@@ -36,12 +36,24 @@ class CycleError(RecipeError):
         super().__init__("Dependency cycle detected: " + " -> ".join(cycle))
 
 
+class LifecycleError(BlprintError):
+    """Raised when the target state violates an object's lifecycle policy."""
+
+
+class ResumeError(BlprintError):
+    """Raised when a previous report must not be reused for this run."""
+
+
+class CheckpointError(BlprintError):
+    """Raised when a checkpoint store fails to load or save."""
+
+
 class TargetError(BlprintError):
     """Raised when a target adapter operation fails."""
 
     def __init__(
         self,
-        message: str,
+        message: str = "Target operation failed",
         *,
         operation: str | None = None,
         object_type: str | None = None,
@@ -53,6 +65,61 @@ class TargetError(BlprintError):
         self.object_type = object_type
         self.external_id = external_id
         self.cause = cause
+
+
+class TargetNotFoundError(TargetError):
+    """The addressed object does not exist."""
+
+
+class TargetAlreadyExistsError(TargetError):
+    """The object cannot be created because it already exists."""
+
+
+class TargetValidationError(TargetError):
+    """The target rejected the payload."""
+
+
+class TargetConflictError(TargetError):
+    """The object was modified concurrently."""
+
+
+class TargetAmbiguousMatchError(TargetError):
+    """More than one object matches a lookup."""
+
+
+class TargetTransientError(TargetError):
+    """Temporary failure; the operation was definitely **not** applied."""
+
+
+class TargetRateLimitError(TargetError):
+    """The request was rejected by a rate limit and was not applied."""
+
+    def __init__(
+        self,
+        message: str = "Rate limit exceeded",
+        *,
+        retry_after: float | None = None,
+        operation: str | None = None,
+        object_type: str | None = None,
+        external_id: str | None = None,
+        cause: BaseException | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            operation=operation,
+            object_type=object_type,
+            external_id=external_id,
+            cause=cause,
+        )
+        self.retry_after = retry_after
+
+
+class TargetUnknownOutcomeError(TargetError):
+    """The operation may or may not have been applied."""
+
+
+class TargetTimeoutError(TargetUnknownOutcomeError):
+    """No response in time; a mutation may still have been applied."""
 
 
 class HookError(BlprintError):
@@ -71,14 +138,27 @@ class ResolutionError(BlprintError):
     """Raised when a Ref or template cannot be resolved."""
 
 
-class UnresolvedObjectError(ResolutionError):
-    """Raised when an object reference has no external id yet."""
+class MissingAttributeError(ResolutionError):
+    """Raised when a referenced attribute, key, or index does not exist."""
+
+
+class SkippedDependencyError(ResolutionError):
+    """Raised when a referenced object was skipped and has no value."""
 
     def __init__(self, object_key: str) -> None:
         self.object_key = object_key
+        super().__init__(f"Object {object_key!r} was skipped and has no value")
+
+
+class UnresolvedObjectError(ResolutionError):
+    """Raised when a value is only known after another object is applied."""
+
+    def __init__(self, object_key: str, path: str | None = None) -> None:
+        self.object_key = object_key
+        self.path = path or f"objects.{object_key}.id"
         super().__init__(
-            f"Cannot resolve objects.{object_key}.id: "
-            f"object {object_key!r} has no external id yet"
+            f"Cannot resolve {self.path}: "
+            f"it is only known after {object_key!r} has been applied"
         )
 
 
@@ -100,9 +180,23 @@ __all__ = [
     "RecipeError",
     "DependencyError",
     "CycleError",
+    "LifecycleError",
+    "ResumeError",
+    "CheckpointError",
     "TargetError",
+    "TargetNotFoundError",
+    "TargetAlreadyExistsError",
+    "TargetValidationError",
+    "TargetConflictError",
+    "TargetAmbiguousMatchError",
+    "TargetTransientError",
+    "TargetRateLimitError",
+    "TargetUnknownOutcomeError",
+    "TargetTimeoutError",
     "HookError",
     "ResolutionError",
+    "MissingAttributeError",
+    "SkippedDependencyError",
     "UnresolvedObjectError",
     "ExecutionError",
 ]
