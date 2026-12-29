@@ -293,6 +293,11 @@ class RunReport:
         }
 
     @property
+    def uncertain(self) -> list[str]:
+        """Addresses of objects that may exist without a known id."""
+        return sorted(k for k, known in self.known_objects.items() if known.uncertain)
+
+    @property
     def summary(self) -> dict[str, int]:
         """Number of objects per action."""
         return dict(Counter(r.action.value for r in self.objects.values()))

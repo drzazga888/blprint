@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
+import pydantic
 import pytest
 
 from blprint import (
@@ -11,6 +12,7 @@ from blprint import (
     Engine,
     ExecutionMode,
     InMemoryTarget,
+    ObjectSpec,
     Recipe,
     RecipeError,
     RecipeSpec,
@@ -214,3 +216,101 @@ def test_unknown_parameter_is_reported() -> None:
 
     with pytest.raises(RecipeError, match="Bad.value.*'project'"):
         Bad.compile()
+
+
+# --- Input validation -----------------------------------------------------
+
+
+class Settings(pydantic.BaseModel):
+    region: str
+    size: int = 1
+
+
+def slug(value: str) -> str:
+    if not value.isalnum():
+        raise ValueError("must be alphanumeric")
+    return value.lower()
+
+
+class Parsed(RecipeClass):
+    name: str = input_param(parse=slug)
+    count: int = input_param(default=1, parse=pydantic.TypeAdapter(int).validate_python)
+    settings: Settings = input_param(default=None, parse=Settings.model_validate)
+    pin: int = input_param(default=0, sensitive=True, parse=int)
+
+    @resource(lookup_fields=("name",))
+    def item(self):
+        return {"name": self.name, "count": self.count, "pin": self.pin}
+
+
+async def test_annotations_are_not_checked() -> None:
+    class Loose(RecipeClass):
+        count: int = input_param()
+
+        @resource(lookup_fields=("count",))
+        def item(self):
+            return {"count": self.count}
+
+    assert (await Engine(InMemoryTarget()).run(Loose, {"count": "bad"})).ok
+
+
+async def test_inputs_are_parsed() -> None:
+    target = InMemoryTarget()
+    inputs = {"name": "Demo", "count": "3", "settings": {"region": "eu"}}
+    (await Engine(target).run(Parsed, inputs)).raise_for_error()
+    assert target.records("item") == {"item-1": {"name": "demo", "count": 3, "pin": 0}}
+    assert Parsed(**inputs).settings == Settings(region="eu")
+
+
+@pytest.mark.parametrize(
+    ("inputs", "name"),
+    [
+        ({"name": "a b"}, "name"),
+        ({"name": "a", "count": "bad"}, "count"),
+        ({"name": "a", "settings": {"size": 1}}, "settings"),
+    ],
+)
+async def test_invalid_inputs_stop_the_run_before_any_call(inputs, name) -> None:
+    target = InMemoryTarget()
+    report = await Engine(target).run(Parsed, inputs)
+    assert report.errors[0].code == "input_invalid"
+    assert name in report.errors[0].message
+    assert target.calls == []
+
+
+async def test_rejected_sensitive_input_is_not_quoted() -> None:
+    report = await Engine(InMemoryTarget()).run(Parsed, {"name": "a", "pin": "hunter-2"})
+    assert "pin: invalid value" in report.errors[0].message
+    assert "hunter" not in str(report.to_dict())
+
+
+async def test_nested_inputs_are_parsed_once_known() -> None:
+    def parent(**extra) -> Recipe:
+        return Recipe(
+            name="parent",
+            objects=(
+                ObjectSpec(
+                    key="org", object_type="org", fields={"n": 1}, lookup_fields=("n",)
+                ),
+                RecipeSpec(
+                    key="child",
+                    recipe=Parsed,
+                    inputs={"name": Ref("objects.org.id"), **extra},
+                ),
+            ),
+        )
+
+    class Ids(InMemoryTarget):
+        async def create(self, object_type, payload):
+            record = await super().create(object_type, payload)
+            return replace(record, id="Org1") if object_type == "org" else record
+
+    target = Ids()
+    (await Engine(target).run(parent())).raise_for_error()
+    assert target.records("item")["item-2"]["name"] == "org1"
+
+    # A known value is rejected although ``name`` is still unknown.
+    target = Ids()
+    report = await Engine(target).run(parent(count="bad"))
+    assert report.errors[0].code == "input_invalid"
+    assert target.mutation_count == 0

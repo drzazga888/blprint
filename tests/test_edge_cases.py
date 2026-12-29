@@ -84,7 +84,7 @@ async def test_uncertain_create_with_id_lookup_only_is_not_repeated(target) -> N
     target.fail_next("create", error=TargetTimeoutError(), after_commit=True)
     first = await run(target, spec)
     second = await run(target, spec, previous_report=first)
-    assert second.errors[0].code == "lifecycle_violation"
+    assert second.errors[0].code == "create_uncertain"
     assert target.count("p") == 1
 
 

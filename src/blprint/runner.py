@@ -15,7 +15,7 @@ import dataclasses
 import hashlib
 import inspect
 import json
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from .compare import same
@@ -33,6 +33,7 @@ from .errors import (
     ResumeError,
     SkippedDependencyError,
     TargetError,
+    UncertainCreateError,
     UnresolvedObjectError,
     ValidationError,
 )
@@ -151,6 +152,7 @@ class Run:
         request_id: str | None,
         services: Any,
         resume: bool,
+        allow_recreate: Collection[str] = (),
     ) -> None:
         self.engine = engine
         self.recipe = recipe
@@ -158,6 +160,7 @@ class Run:
         self.targets = targets
         self.previous = previous
         self.resume = resume
+        self.allow_recreate = frozenset(allow_recreate)
         self.redactor = Redactor()
         self.report = RunReport(
             recipe=recipe.name,
@@ -215,6 +218,7 @@ class Run:
                 (DependencyError, "dependency_error"),
                 (RecipeError, "invalid_recipe"),
                 (ResolutionError, "resolution_failed"),
+                (UncertainCreateError, "create_uncertain"),
                 (LifecycleError, "lifecycle_violation"),
                 (ResumeError, "resume_incompatible"),
                 (CheckpointError, "checkpoint_failed"),
@@ -506,6 +510,14 @@ class Run:
             previous, self.known = parse_previous(self.previous)
             if previous is not None:
                 self._check_previous(previous)
+            for address in sorted(self.allow_recreate):
+                known = self.known.get(address)
+                if known is None or not known.uncertain:
+                    self._warn(
+                        "not_uncertain",
+                        f"allow_recreate names {address!r}, which has no "
+                        "uncertain create",
+                    )
         except (InputError, ResumeError, CheckpointError) as exc:
             code = {
                 InputError: "input_invalid",
@@ -619,7 +631,9 @@ class Run:
             try:
                 inputs = prepare_inputs(recipe.inputs_schema, raw)
             except Exception:
-                if unknown:
+                # Recipe classes handle unknown values themselves, so their
+                # errors are always about values that are known.
+                if unknown and not hasattr(recipe.inputs_schema, "__blprint_inputs__"):
                     return unknown[0]
                 raise
         except Exception as exc:

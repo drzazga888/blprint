@@ -171,11 +171,9 @@ validations, and read-only planning before persistence.
 ### ADR-017: Checkpoints complement target lookups
 - **Decision:** The core stays stateless. An optional `CheckpointStore` receives
   the redacted report after each mutation. A failure to save stops the run.
-  Before creating an object that no lookup could find again, the attempt itself
-  is saved.
-- **Rationale:** A process can die between the mutation and the checkpoint, so
-  lookups remain the main protection against duplicates. Where there is none, it
-  is safer to stop than to guess.
+  Before each create, the attempt itself is saved (see ADR-021).
+- **Rationale:** A process can die between the mutation and the checkpoint. The
+  next run has to know that an object may exist.
 - **Consequences:** Reports carry ids that a run did not get to
   (`RunReport.carried`), so a failed resume does not lose them.
 
@@ -194,8 +192,34 @@ validations, and read-only planning before persistence.
 
 ### ADR-020: Resilience is provided as target wrappers
 - **Decision:** `RetryTarget`, `RateLimitTarget`, and `ThreadedTarget` wrap any
-  `TargetPort`. A create that may have been applied is never retried.
+  `TargetPort`. A create that may have been applied is not retried, unless the
+  adapter declares `idempotent_create`.
 - **Rationale:** Policies differ per target and compose without engine options.
+
+### ADR-021: An uncertain create is only repeated with permission
+- **Decision:** If an earlier create may have succeeded and lookups do not find
+  the object, the run fails with `create_uncertain`. Permission comes from
+  `allow_recreate` for one run, `on_uncertain_create="create"` for an object, or
+  `idempotent_create` for an adapter. `rediscovery_timeout` bounds the wait.
+- **Rationale:** With lagging reads, a miss does not prove that nothing was
+  created. A run that has to be confirmed is cheaper than a duplicate.
+- **Consequences:** A create that really failed without a clear response needs a
+  confirmation. An object with a recorded id is different: it did exist, so if it
+  is missing after the timeout, it was deleted and is created again.
+
+### ADR-022: Planned writes are decided again under a concurrency key
+- **Decision:** After acquiring its `concurrency_key`, a planned write is decided
+  again from fresh reads. Objects without a key keep their preflight decision.
+- **Rationale:** Another run may have held the key since preflight. The extra
+  read is only paid by those who asked for exclusivity.
+- **Consequences:** Exclusive within one engine. A lock across workers needs
+  leases and fencing, and a unique constraint in the target is more reliable.
+
+### ADR-023: Annotations of class inputs are not enforced
+- **Decision:** `input_param(parse=...)` validates at run time; annotations alone
+  do not.
+- **Rationale:** The core has no dependencies, and enforcing only the annotations
+  that the standard library can check would be a surprising half measure.
 
 ## Considered and declined
 

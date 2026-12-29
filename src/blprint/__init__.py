@@ -35,6 +35,7 @@ from .errors import (
     TargetTransientError,
     TargetUnknownOutcomeError,
     TargetValidationError,
+    UncertainCreateError,
     UnresolvedObjectError,
     ValidationError,
 )
@@ -80,7 +81,7 @@ from .resilience import (
 from .testing import InMemoryCheckpointStore, InMemoryTarget, assert_idempotent
 from .values import UNSET, Unknown
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "__version__",
@@ -119,6 +120,7 @@ __all__ = [
     "TargetTransientError",
     "TargetUnknownOutcomeError",
     "TargetValidationError",
+    "UncertainCreateError",
     "UnresolvedObjectError",
     "ValidationError",
     "EventType",

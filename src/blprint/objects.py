@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from .compare import compute_changes, create_changes, same, update_payload
@@ -21,6 +21,7 @@ from .errors import (
     TargetNotFoundError,
     TargetTimeoutError,
     TargetUnknownOutcomeError,
+    UncertainCreateError,
     UnresolvedObjectError,
 )
 from .events import EventType
@@ -40,7 +41,7 @@ from .report import (
     ObjectResult,
     Stage,
 )
-from .resilience import poll_until
+from .resilience import PollTimeoutError, poll_until
 from .resolve import parse_path
 from .values import Unknown, collect_unknowns, strip_unset
 
@@ -491,7 +492,7 @@ class ObjectReconciler:
                 ) from exc
 
     async def _get_current(
-        self, spec: ObjectSpec, external_id: str
+        self, spec: ObjectSpec | ObjectResult, external_id: str
     ) -> TargetRecord | None:
         record = await self._target_call(
             "get_current",
@@ -534,33 +535,56 @@ class ObjectReconciler:
             if address != node.address:
                 self.renamed[address] = node.address
         recorded = known.external_id if known is not None else None
+        uncertain = known is not None and known.uncertain
         explicit = any(item is not None for item in ids)
-        if recorded is not None and not explicit:
-            record = await self._get_current(spec, recorded)
-            if record is not None:
-                return record, True
-        for lookup, lookup_id in zip(spec.lookups, ids, strict=True):
-            record = await self._lookup(node, lookup, lookup_id, payload)
-            if record is not None:
-                ours = known is not None and (
-                    known.uncertain or known.external_id == record.id
-                )
-                return record, ours
-        if recorded is not None and explicit:
-            # The explicit id has precedence, but it does not exist.
-            record = await self._get_current(spec, recorded)
-            if record is not None:
-                return record, True
-        record = await self._lookup_former(node, payload)
-        if record is not None:
-            return record, True
-        if known is not None and known.uncertain and not spec.rediscoverable:
-            raise LifecycleError(
-                "A previous create may have succeeded, and there is no lookup to "
-                "find out; add lookup_fields, or pass the known id (or a "
-                "previous_report without this object) explicitly"
+
+        async def find() -> tuple[TargetRecord, bool] | None:
+            if recorded is not None and not explicit:
+                record = await self._get_current(spec, recorded)
+                if record is not None:
+                    return record, True
+            for lookup, lookup_id in zip(spec.lookups, ids, strict=True):
+                record = await self._lookup(node, lookup, lookup_id, payload)
+                if record is not None:
+                    return record, uncertain or recorded == record.id
+            if recorded is not None and explicit:
+                # The explicit id has precedence, but it does not exist.
+                record = await self._get_current(spec, recorded)
+                if record is not None:
+                    return record, True
+            record = await self._lookup_former(node, payload)
+            return None if record is None else (record, True)
+
+        expected = recorded is not None or (
+            uncertain and (explicit or spec.rediscoverable)
+        )
+        found = await self._poll(find, spec.rediscovery_timeout if expected else 0)
+        if found is not None:
+            return found
+        creates = spec.lifecycle not in (Lifecycle.READ_ONLY, Lifecycle.UPDATE_ONLY)
+        allowed = {node.address, address} & self.run.allow_recreate
+        if uncertain and creates and not allowed and not self._may_repeat(spec):
+            # Not finding it proves nothing: reads may lag behind.
+            raise UncertainCreateError(
+                "An earlier create may have succeeded, but the object cannot be "
+                "found. Run again later, or confirm that it does not exist with "
+                f"allow_recreate=[{address!r}]"
             )
         return None, False
+
+    @staticmethod
+    async def _poll(read: Callable[[], Awaitable[Any]], timeout: float) -> Any:
+        """Read once, or until there is a result or time is up."""
+        try:
+            return await poll_until(read, timeout=timeout)
+        except PollTimeoutError:
+            return None
+
+    def _may_repeat(self, spec: ObjectSpec) -> bool:
+        """True if a create may be sent again although it may have worked."""
+        return spec.on_uncertain_create == "create" or bool(
+            getattr(self._target(spec.target), "idempotent_create", False)
+        )
 
     async def _lookup(
         self,
@@ -648,17 +672,27 @@ class ObjectReconciler:
                 lock = self.object_locks.setdefault(owner, asyncio.Lock())
                 await stack.enter_async_context(lock)
             self.run.check_abort()
-            node.decision = decision = await self._current_decision(node)
+            node.decision = decision = await self._current_decision(
+                node, recheck=key is not None
+            )
             if decision.mutation is None:
                 return await self.run.record(decision.result)
             if decision.result.action is Action.PLANNED_CREATE:
                 return await self._create(node, decision)
             return await self._update(node, decision)
 
-    async def _current_decision(self, node: Node) -> Decision:
-        """Return the preflight decision, re-evaluated if it is outdated."""
+    async def _current_decision(self, node: Node, *, recheck: bool) -> Decision:
+        """Return the preflight decision, re-evaluated if it is outdated.
+
+        ``recheck`` re-evaluates planned writes in any case, because another run
+        may have held the concurrency key since preflight.
+        """
         decision = node.decision
+        if recheck and isinstance(node.spec, PatchSpec):
+            await self._reread(self._patch_owner(node)[0])
         if decision is None or decision.result.action is Action.BLOCKED:
+            return await self._decide(node)
+        if recheck and decision.mutation is not None:
             return await self._decide(node)
         state = self.states.get(self._object_key(decision.result))
         if state is not None and state.version != decision.state_version:
@@ -672,6 +706,16 @@ class ObjectReconciler:
             and node.scope.recipe.hooks.before_mutation is None
         )
         return await self._decide(node, reuse=decision if reusable else None)
+
+    async def _reread(self, owner: ObjectResult) -> None:
+        """Refresh the state a patch is compared with."""
+        state = self.states.get(self._object_key(owner))
+        # The response to our own write is more recent than a lagging read.
+        if state is None or state.version or owner.external_id is None:
+            return
+        record = await self._get_current(owner, owner.external_id)
+        if record is not None:
+            state.data = dict(record.data)
 
     async def _update(self, node: Node, decision: Decision) -> ObjectResult:
         planned = decision.result
@@ -718,12 +762,16 @@ class ObjectReconciler:
             reason="create was sent, but its outcome is unknown",
         )
         results = self.run.report.objects
-        if not spec.rediscoverable and self.run.engine.checkpoint_store is not None:
-            # Nothing could find this object again if we crash right after the
-            # target created it, so record the attempt first.
+        if self.run.engine.checkpoint_store is not None and not self._may_repeat(spec):
+            # If we crash right after the target created the object, the next
+            # run has to know, so record the attempt first.
             self.run.check_abort()
             results[node.address] = uncertain
-            await self.run.save_checkpoint()
+            try:
+                await self.run.save_checkpoint()
+            except BaseException:
+                results.pop(node.address, None)  # Nothing was sent.
+                raise
         try:
             record = await self._target_call(
                 "create", spec.target, spec.object_type, mutation, mutates=True
@@ -756,16 +804,23 @@ class ObjectReconciler:
 
     async def _rediscover(self, node: Node, decision: Decision) -> TargetRecord | None:
         """Look for an object whose create did not return a clear result."""
-        for lookup in node.spec.lookups:
-            if lookup.id is not None:
-                continue
-            try:
-                record = await self._lookup(node, lookup, None, decision.desired or {})
-            except Exception:
-                return None  # Report the original error.
-            if record is not None:
-                return record
-        return None
+        spec: ObjectSpec = node.spec
+
+        async def find() -> TargetRecord | None:
+            for lookup in spec.lookups:
+                if lookup.id is not None:
+                    continue
+                # A failing lookup must not hide the original error.
+                with contextlib.suppress(Exception):
+                    record = await self._lookup(
+                        node, lookup, None, decision.desired or {}
+                    )
+                    if record is not None:
+                        return record
+            return None
+
+        timeout = spec.rediscovery_timeout if spec.rediscoverable else 0
+        return await self._poll(find, timeout)
 
     async def _completed(
         self,

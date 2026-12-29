@@ -15,6 +15,11 @@ class TargetPort(Protocol):
     failure means. The important distinction for ``create`` is between "was not
     applied" (``TargetTransientError``, ``TargetRateLimitError``, ...) and "may
     have been applied" (``TargetTimeoutError``, ``TargetUnknownOutcomeError``).
+
+    An adapter may set ``idempotent_create = True`` if repeating a create with
+    the same payload returns the existing object instead of a duplicate, for
+    example because it sends a correlation id as idempotency key. Uncertain
+    creates are then repeated.
     """
 
     async def lookup(

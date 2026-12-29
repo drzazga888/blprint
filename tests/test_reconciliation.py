@@ -470,7 +470,7 @@ async def test_lost_create_response_without_lookup_is_not_repeated(target) -> No
     assert report.objects["item"].action is Action.UNCERTAIN
     previous = json.loads(json.dumps(report.to_dict()))
     again = await run(target, spec, previous_report=previous)
-    assert again.errors[0].code == "lifecycle_violation"
+    assert again.errors[0].code == "create_uncertain"
     assert target.count("item") == 1
     # Still uncertain after another failed run; resolved by a lookup.
     third = await run(target, item(), previous_report=again)
@@ -552,8 +552,9 @@ async def test_checkpoint_modes_and_failures(target) -> None:
         recipe(item("a", "a"), item("b", "b", deps=("a",))), request_id="r"
     )
     assert report.errors[0].code == "checkpoint_failed"
-    assert report.object_ids == {"a": "a-1"}
-    assert target.count("b") == 0
+    # The attempt could not be recorded, so nothing was sent.
+    assert target.mutation_count == 0
+    assert report.uncertain == []
 
 
 async def test_resume_warnings_and_policy(target) -> None:

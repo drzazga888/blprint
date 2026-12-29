@@ -17,7 +17,7 @@ import typing
 from collections.abc import Callable
 from typing import Any, ClassVar
 
-from .errors import RecipeError
+from .errors import InputError, RecipeError
 from .model import (
     Computed,
     Hooks,
@@ -34,9 +34,24 @@ from .values import MISSING, collect_unknowns
 
 
 class _Param:
-    def __init__(self, default: Any, sensitive: bool) -> None:
+    def __init__(
+        self, default: Any, sensitive: bool, parse: Callable[[Any], Any] | None
+    ) -> None:
         self.default = default
         self.sensitive = sensitive
+        self.parse = parse
+
+    def parsed(self, value: Any) -> Any:
+        if self.parse is None:
+            return value
+        try:
+            return self.parse(value)
+        except Exception as exc:
+            # Validation messages usually quote (parts of) the value.
+            reason = "invalid value" if self.sensitive else exc
+            raise InputError(f"{self.name}: {reason}") from (
+                None if self.sensitive else exc
+            )
 
     def __set_name__(self, owner: type, name: str) -> None:
         self.name = name
@@ -53,9 +68,18 @@ class _Param:
         return instance._touch(value)
 
 
-def input_param(*, default: Any = MISSING, sensitive: bool = False) -> Any:
-    """Declare an input; required unless ``default`` is given."""
-    return _Param(default, sensitive)
+def input_param(
+    *,
+    default: Any = MISSING,
+    sensitive: bool = False,
+    parse: Callable[[Any], Any] | None = None,
+) -> Any:
+    """Declare an input; required unless ``default`` is given.
+
+    The annotation is for type checkers only. ``parse(value)`` validates and
+    converts a given value, and raises to reject it; defaults are not parsed.
+    """
+    return _Param(default, sensitive, parse)
 
 
 class _Step:
@@ -171,7 +195,7 @@ class RecipeClass:
             elif collect_unknowns(bound.arguments[name]):
                 self._unknown[name] = bound.arguments[name]
             else:
-                setattr(self, name, bound.arguments[name])
+                setattr(self, name, param.parsed(bound.arguments[name]))
 
     @classmethod
     def compile(cls) -> Recipe:

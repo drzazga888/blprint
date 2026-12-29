@@ -109,7 +109,8 @@ in [`examples/workspace.py`](examples/workspace.py).
 
 `Recipe.inputs_schema` may be a dataclass type, or a callable that receives the
 raw mapping and returns normalized inputs (`None` keeps the mapping). Invalid
-inputs stop the run with an `input_invalid` error. Values of
+inputs stop the run with an `input_invalid` error before any target is called.
+With pydantic, use `inputs_schema=MyModel.model_validate`. Values of
 `sensitive_inputs=("password",)` are masked wherever they show up in reports.
 
 ### Computed values
@@ -315,6 +316,30 @@ report = await engine.run(Workspace, {"name": "demo", "owner_email": "o@x"})
 resource. Subclasses can add and override steps, or remove one with
 `step = None`.
 
+Annotations are for type checkers only: `count: int = input_param()` accepts
+`"bad"`. To validate an input at run time, pass `parse`, any function that
+returns the value to use or raises:
+
+```python
+class Settings(BaseModel):
+    region: str
+    size: int = 1
+
+class Deployment(RecipeClass):
+    count: int = input_param(parse=TypeAdapter(int).validate_python)
+    settings: Settings = input_param(parse=Settings.model_validate)
+
+    @validation
+    def fits(self) -> None:  # checks across inputs
+        if self.count > self.settings.size:
+            raise ValueError("count exceeds size")
+```
+
+A rejected input stops the run with `input_invalid` before any target is called.
+Inputs of a nested recipe that depend on an object which does not exist yet are
+parsed once it does. Defaults are not parsed. Errors about `sensitive` inputs do
+not quote the value.
+
 ### Typed objects
 
 Dataclasses and pydantic v2 models work as `fields` without setup. Declare
@@ -366,8 +391,28 @@ engine = Engine(
 ```
 
 `ObjectSpec.target` selects an adapter by name; `Engine(target)` sets the
-default one. Limits are shared by concurrent runs of the engine. Objects with
-the same `concurrency_key` are applied one at a time.
+default one. Limits are shared by concurrent runs of the engine.
+
+**Concurrent runs.** Decisions are made before the first write, so two runs of
+the same request can both plan to create the same object:
+
+```python
+await asyncio.gather(
+    engine.run(recipe, inputs, request_id="r1"),
+    engine.run(recipe, inputs, request_id="r1"),
+)
+```
+
+Objects with the same `concurrency_key` (a value, `Ref`, or `fn(ctx)`) are
+applied one at a time, and each planned write is decided again once it is its
+turn. The second run then finds the object that the first one created. Without a
+key, both runs may create it. The key has limits:
+
+- It only works within one `Engine` instance and event loop. Across processes or
+  workers, rely on a unique constraint in the target, or a lock around the run.
+- The target has to return an object as soon as it is created. If its reads lag
+  behind, the second run cannot see it either.
+- Runs with the same `request_id` still overwrite each other's checkpoints.
 
 ### Reports and resume
 
@@ -387,8 +432,26 @@ with the same `request_id`. `resume=False` starts fresh.
 
 If the response to a create is lost (`TargetTimeoutError`,
 `TargetUnknownOutcomeError`), the engine looks the object up. If it cannot be
-found, the result is `Action.UNCERTAIN`. A later run looks again, and refuses to
-create a possible duplicate if the object has no lookup.
+found, the result is `Action.UNCERTAIN`, and `report.uncertain` lists its
+address. A later run looks again. If the object is still missing, that is no
+proof that it does not exist, because reads can lag behind, so the run fails with
+`create_uncertain` instead of creating a possible duplicate. What you can do:
+
+| | |
+| --- | --- |
+| `rediscovery_timeout=30` on the object | keep looking for up to 30 seconds before giving up |
+| `engine.run(..., allow_recreate=["project"])` | create it again, after you checked that it does not exist |
+| `idempotent_create = True` on the adapter | repeating a create returns the existing object, so it is always safe |
+| `on_uncertain_create="create"` on the object | create it again without asking; only safe if lookups never lag |
+
+`rediscovery_timeout` also applies to objects whose id was recorded by an earlier
+run. If such an object is not found, it counts as deleted and is created again,
+so set the timeout for every target with lagging reads.
+
+With a `CheckpointStore`, the attempt is saved before each create, so a process
+that dies in between also leaves the object uncertain. This needs a
+`previous_report` or a checkpoint: a run without either knows nothing of earlier
+attempts.
 
 ### Sensitive data
 
@@ -433,8 +496,8 @@ whether a failed create may have been applied:
 Optional wrappers:
 
 - `RetryTarget(target, max_attempts=3, timeout=30)` retries with exponential
-  backoff and honors `retry_after`. It never repeats a create that may have
-  been applied.
+  backoff and honors `retry_after`. It does not repeat a create that may have
+  been applied, unless the adapter declares `idempotent_create = True`.
 - `RateLimitTarget(target, rate=10, per=1)` spaces out operations.
 - `ThreadedTarget(sync_target)` runs a blocking adapter in threads;
   `ThreadedTarget(factory=...)` creates one adapter per thread.

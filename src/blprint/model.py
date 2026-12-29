@@ -158,7 +158,8 @@ class _Reconciled:
     refresh_after_update: bool = False
     #: Seconds to keep polling until a refreshed object becomes readable.
     refresh_timeout: float = 0.0
-    #: Objects whose keys resolve to the same value are applied one at a time.
+    #: Objects whose keys resolve to the same value are applied one at a time
+    #: within an engine, and planned writes are decided again under the lock.
     concurrency_key: Any = None
 
     def _check_options(self) -> None:
@@ -196,6 +197,12 @@ class ObjectSpec(_Reconciled):
     #: Sent on create; a later difference is an error instead of an update.
     immutable_fields: tuple[str, ...] = ()
     refresh_after_create: bool = False
+    #: What to do if an earlier create may have succeeded, but the object cannot
+    #: be found. ``create`` is only safe if lookups are strongly consistent.
+    on_uncertain_create: Literal["fail", "create"] = "fail"
+    #: Seconds to keep looking for an object that should exist: after a create
+    #: with an unknown outcome, or if a previous run recorded its id.
+    rediscovery_timeout: float = 0.0
     #: Name of the adapter in ``Engine(targets=...)``.
     target: str | None = None
     #: Former keys of this object, used to find it after a rename.
@@ -216,6 +223,8 @@ class ObjectSpec(_Reconciled):
                 object.__setattr__(self, name, _names(value, name))
         if self.update_payload not in ("full", "changes"):
             raise ValueError("update_payload must be 'full' or 'changes'")
+        if self.on_uncertain_create not in ("fail", "create"):
+            raise ValueError("on_uncertain_create must be 'fail' or 'create'")
         object.__setattr__(self, "lifecycle", Lifecycle(self.lifecycle))
         if self.lookup is not None:
             if self.lookup_fields is not None:

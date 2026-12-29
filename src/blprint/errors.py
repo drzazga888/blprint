@@ -40,6 +40,10 @@ class LifecycleError(BlprintError):
     """Raised when the target state violates an object's lifecycle policy."""
 
 
+class UncertainCreateError(LifecycleError):
+    """Raised instead of creating an object that may already exist."""
+
+
 class ResumeError(BlprintError):
     """Raised when a previous report must not be reused for this run."""
 
@@ -181,6 +185,7 @@ __all__ = [
     "DependencyError",
     "CycleError",
     "LifecycleError",
+    "UncertainCreateError",
     "ResumeError",
     "CheckpointError",
     "TargetError",

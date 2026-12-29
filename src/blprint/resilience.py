@@ -33,6 +33,10 @@ class ExponentialBackoff:
         return random.uniform(0, delay) if self.jitter else delay
 
 
+class PollTimeoutError(TimeoutError):
+    """The condition was not met in time (not a timeout of ``read`` itself)."""
+
+
 async def poll_until(
     read: Callable[[], Awaitable[Any]],
     until: Callable[[Any], bool] = lambda value: value is not None,
@@ -55,7 +59,7 @@ async def poll_until(
         attempt += 1
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError(f"Condition not met within {timeout} seconds")
+            raise PollTimeoutError(f"Condition not met within {timeout} seconds")
         await asyncio.sleep(min(remaining, backoff.delay(attempt)))
 
 
@@ -64,6 +68,11 @@ class TargetWrapper:
 
     def __init__(self, target: Any) -> None:
         self.target = target
+
+    @property
+    def idempotent_create(self) -> bool:
+        """Whether the wrapped adapter guarantees idempotent creates."""
+        return bool(getattr(self.target, "idempotent_create", False))
 
     async def call(self, operation: str, *args: Any) -> Any:
         """Forward one operation; override to add behavior."""
@@ -88,8 +97,9 @@ class RetryTarget(TargetWrapper):
     """Retries failed operations and optionally limits their duration.
 
     Reads and updates are idempotent and are also retried if their outcome is
-    unknown. ``create`` never is, because a second attempt could create a
-    duplicate; the engine looks the object up instead.
+    unknown. ``create`` is not, because a second attempt could create a
+    duplicate; the engine looks the object up instead. The exception are
+    adapters that declare ``idempotent_create``.
     """
 
     def __init__(
@@ -120,7 +130,7 @@ class RetryTarget(TargetWrapper):
             except Exception as exc:
                 uncertain = isinstance(exc, TargetUnknownOutcomeError)
                 retryable = (
-                    operation != "create"
+                    operation != "create" or self.idempotent_create
                     if uncertain
                     else isinstance(exc, self.retry_on)
                 )
@@ -187,6 +197,11 @@ class ThreadedTarget(TargetWrapper):
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="blprint-target"
         )
+
+    @property
+    def idempotent_create(self) -> bool:
+        source = self.target if self._factory is None else self._factory
+        return bool(getattr(source, "idempotent_create", False))
 
     def _adapter(self) -> Any:
         if self._factory is None:

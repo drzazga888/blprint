@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Collection, Mapping
 from typing import Any
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
@@ -124,18 +124,23 @@ class Engine:
         request_id: str | None = None,
         context: Any = None,
         resume: bool = True,
+        allow_recreate: Collection[str] = (),
     ) -> RunReport:
         """Run a recipe and return its report; failures do not raise.
 
         ``request_id`` identifies the logical request across runs. It is the
         namespace of ``resource.uuid`` and the key of the checkpoint store.
-        ``resume=False`` ignores a stored checkpoint.
+        ``resume=False`` ignores a stored checkpoint. ``allow_recreate`` names
+        objects (see ``report.uncertain``) that may be created although an
+        earlier create may have succeeded.
 
         If the call is cancelled while objects are being mutated, no new
         mutation is started, and in-flight ones are completed (and
         checkpointed) before ``CancelledError`` is raised. A second
         cancellation does not wait.
         """
+        if isinstance(allow_recreate, str):
+            raise ValueError("allow_recreate must be a collection of addresses")
         targets: dict[str, Any] = dict(self.targets)
         default = target if target is not None else self.target
         if default is not None:
@@ -149,6 +154,7 @@ class Engine:
             None if request_id is None else str(request_id),
             context if context is not None else self.context,
             resume,
+            allow_recreate,
         )
         task = asyncio.ensure_future(run.execute(inputs))
         try:
